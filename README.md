@@ -60,9 +60,9 @@ Or, after step 2 and a new login, from anywhere:
 setup-ai-user claude
 ```
 
-- Creates a non-privileged agent user with no sudo access. The name is required — `claude` unless you choose another
+- Creates a non-privileged agent user with no sudo access. The name is required — `claude` unless you choose another. The home is `/agents/home/<username>`, so that the homes and the workspaces of the agents share one volume while the `ubuntu` home stays on the boot disk — see [Workspaces](#workspaces)
 - Installs the agent user dotfiles, backing up any local changes
-- Creates `/workspace/<username>`, owned by the agent user and its own group, mode 2770. `/workspace` itself belongs to `ubuntu`, mode 751, so an agent can enter its own directory but cannot list the others. The script stops if the agent's primary group is not private to it
+- Creates `/agents/workspace/<username>`, owned by the agent user and its own group, mode 2770. `/agents/workspace` itself belongs to `ubuntu`, mode 751, so an agent can enter its own directory but cannot list the others. The script stops if the agent's primary group is not private to it
 - Adds `ubuntu` to the agent group, so `ubuntu` has full access to every agent workspace while no agent can reach another one
 - Installs shared tools for the agent user (see below)
 - Installs Claude Code via native installer
@@ -148,15 +148,15 @@ Each run lists what it backed up, with a `diff` command for each file. Only the 
 To take your changes into the new version:
 
 ```bash
-B=/home/claude/.dotfile-backups/<date>
-sudo -u claude diff $B/.bashrc.local /home/claude/.bashrc.local
-sudo -u claude nano /home/claude/.bashrc.local   # copy across what you want
+B=/agents/home/claude/.dotfile-backups/<date>
+sudo -u claude diff $B/.bashrc.local /agents/home/claude/.bashrc.local
+sudo -u claude nano /agents/home/claude/.bashrc.local   # copy across what you want
 ```
 
 Or merge the three versions — yours, the one you changed, and the new one — with `git merge-file`. Conflicts are marked in the file, as in a git merge:
 
 ```bash
-sudo -u claude git merge-file -p $B/.bashrc.local $B/.bashrc.local.base /home/claude/.bashrc.local > merged
+sudo -u claude git merge-file -p $B/.bashrc.local $B/.bashrc.local.base /agents/home/claude/.bashrc.local > merged
 ```
 
 #### `~/.gitconfig`
@@ -170,20 +170,23 @@ The first run on a VM set up before this change backs up `~/.gitconfig` and leav
 A dotfile taken out of the repo is not removed from the VM. Remove it by hand, with the copy the script keeps:
 
 ```bash
-sudo rm /home/claude/.thefile /var/lib/slopbot/dotfiles/claude/.thefile
+sudo rm /agents/home/claude/.thefile /var/lib/slopbot/dotfiles/claude/.thefile
 ```
 
 ### Workspaces
 
-Each agent user gets its own directory. `WORKSPACE_ROOT` is set in `/etc/environment`, and each agent shell sets `WORKSPACE` from it:
+Everything that belongs to the agents is under `/agents`: the homes in `/agents/home`, and one workspace per agent in `/agents/workspace`. `WORKSPACE_ROOT` is set in `/etc/environment`, and each agent shell sets `WORKSPACE` from it:
 
 ```
-/workspace              ubuntu:ubuntu    751
-/workspace/claude       claude:claude    2770
-/workspace/bob          bob:bob          2770
+/agents                     root:root        755
+/agents/home                root:root        751
+/agents/home/claude         claude:claude    700
+/agents/workspace           ubuntu:ubuntu    751
+/agents/workspace/claude    claude:claude    2770
+/agents/workspace/bob       bob:bob          2770
 ```
 
-`ubuntu` is a member of the `claude` and `bob` groups, so it can read and write both. `claude` is not in `bob`'s group, so the agents are kept apart, and `/workspace` has no read bit for others, so `claude` cannot list it to learn that `bob` exists. The setgid bit makes new files take the directory group, and the agent's `umask 007` leaves them writable by that group.
+`ubuntu` is a member of the `claude` and `bob` groups, so it can read and write both. `claude` is not in `bob`'s group, so the agents are kept apart, and `/agents/workspace` and `/agents/home` have no read bit for others, so `claude` cannot list either to learn that `bob` exists. Each home is mode 700. The setgid bit makes new files take the directory group, and the agent's `umask 007` leaves them writable by that group.
 
 The agent's primary group must be private to it, as `adduser` makes it. The script stops with an error if the account was made with a shared primary group such as `users`, since every member of that group would reach the workspace. It also warns about any other user in the group, whether as a supplementary member or through their primary group.
 
@@ -191,9 +194,11 @@ A new group takes effect at the next login, so log out and back in after adding 
 
 The container image caches are in the workspace as well, so that pulled images sit on the workspace volume rather than in the home directory. Each agent shell sets `APPTAINER_CACHEDIR` and `SINGULARITY_CACHEDIR` to `$WORKSPACE/.apptainer/cache`, and `NXF_APPTAINER_CACHEDIR` and `NXF_SINGULARITY_CACHEDIR` to `$WORKSPACE/.apptainer/images`. The first pair is the layer cache of Apptainer. The second pair is where Nextflow keeps the images that it pulls, under either of the names that a pipeline can use.
 
-On a VM set up by an earlier version, `/workspace` belongs to one agent and holds its files. The script does not take the directory over while anything other than agent directories is in it. Move the files into `/workspace/<username>/` first, then run it again.
+The script does not take the workspace root over while anything other than agent directories is in it. Move the files into `/agents/workspace/<username>/` first, then run it again.
 
-`/workspace` does not have to be a mount. Without one, the script makes a plain directory on the root disk. To keep the agents' work on its own volume, mount it at `/workspace` before the first agent setup. The `lost+found` directory of an ext4 volume is ignored. A volume mounted after the fact hides the files already there: copy them onto the volume, mount it, then run `setup-ai-user.sh` again for each agent to restore the ownership and modes.
+`/agents` does not have to be a mount. Without one, the script makes plain directories on the root disk. To keep the agents' homes and work on their own volume, mount it at `/agents` before the first agent setup, with `nosuid,nodev`: nothing the agents run needs a setuid binary from a home. A volume mounted after the fact hides the files already there: copy them onto the volume, mount it, then run `setup-ai-user.sh` again for each agent to restore the ownership and modes.
+
+To use a different root, give `AGENTS_ROOT` to the script: `sudo AGENTS_ROOT=/data ./scripts/setup-ai-user.sh claude`. The homes go in `<root>/home` and the workspaces in `<root>/workspace`. Every run writes `WORKSPACE_ROOT` to `/etc/environment`, so give the same value every time. An agent that exists keeps the home it has. The script warns when that home is not under `<root>/home`, and shows the `usermod` command that moves it.
 
 #### Non-interactive shells
 
@@ -210,7 +215,7 @@ The umask, `WORKSPACE` and the container cache variables are set another way as 
 `setup-ai-user.sh` copies `.bash_secrets.example` to `~/.bash_secrets` automatically (if not already present). Edit it to fill in your values:
 
 ```bash
-sudo -u claude nano /home/claude/.bash_secrets
+sudo -u claude nano /agents/home/claude/.bash_secrets
 ```
 
 The file is sourced on every login. When `GH_TOKEN` is set, `gh auth setup-git` is run automatically to configure git credential helpers.

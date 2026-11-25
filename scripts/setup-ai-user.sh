@@ -21,8 +21,19 @@ if [[ ! "$USER_NAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
     echo "ERROR: '${USER_NAME}' is not a valid user name" >&2
     exit 2
 fi
-WORKSPACE_ROOT="/workspace"
-USER_HOME="/home/${USER_NAME}"
+
+# Everything that belongs to the agents sits under AGENTS_ROOT, so that one
+# volume mounted there holds the homes and the workspaces, and the ubuntu
+# home stays on the boot disk.
+#   sudo AGENTS_ROOT=/data ./setup-ai-user.sh claude
+AGENTS_ROOT="${AGENTS_ROOT:-/agents}"
+if [[ "$AGENTS_ROOT" != /?* ]]; then
+    echo "ERROR: AGENTS_ROOT must be an absolute path below /" >&2
+    exit 2
+fi
+AGENTS_ROOT="${AGENTS_ROOT%/}"
+WORKSPACE_ROOT="${AGENTS_ROOT}/workspace"
+HOME_ROOT="${AGENTS_ROOT}/home"
 USER_WORKSPACE="${WORKSPACE_ROOT}/${USER_NAME}"
 
 # The first two octets of the agent networks: each agent gets one /24 under
@@ -46,8 +57,25 @@ AGENT_DNS_IP="${AGENT_NET_PREFIX}.0.1"
 # Create user
 # ---------------------------------------------------------------------------
 echo "==> Creating user"
+# The homes of the agents go under HOME_ROOT. It is 751, as the workspace
+# root is: an agent can pass through it to its own home, but cannot list it
+# to see which other agents exist. Each home is 700, set further down. An
+# account that exists keeps the home it has, wherever that is.
+mkdir -p "$HOME_ROOT"
+chown root:root "$AGENTS_ROOT" "$HOME_ROOT"
+chmod 755 "$AGENTS_ROOT"
+chmod 751 "$HOME_ROOT"
 if ! id "$USER_NAME" &>/dev/null; then
-    adduser --disabled-password --gecos "" "$USER_NAME"
+    adduser --disabled-password --gecos "" --home "${HOME_ROOT}/${USER_NAME}" "$USER_NAME"
+fi
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+if [[ -z "$USER_HOME" || ! -d "$USER_HOME" ]]; then
+    echo "ERROR: no home directory for '${USER_NAME}'" >&2
+    exit 1
+fi
+if [[ "$USER_HOME" != "${HOME_ROOT}/"* ]]; then
+    echo "WARNING: the home of ${USER_NAME} is ${USER_HOME}, not under ${HOME_ROOT}." >&2
+    echo "         To move it:  usermod -d ${HOME_ROOT}/${USER_NAME} -m ${USER_NAME}" >&2
 fi
 
 # ---------------------------------------------------------------------------
@@ -184,7 +212,9 @@ usermod -s /bin/bash "$USER_NAME"
 # Environment + interactive niceties
 # ---------------------------------------------------------------------------
 echo "==> Setting global WORKSPACE_ROOT env var"
-if ! grep -q '^WORKSPACE_ROOT=' /etc/environment 2>/dev/null; then
+if grep -q '^WORKSPACE_ROOT=' /etc/environment 2>/dev/null; then
+    sed -i "s|^WORKSPACE_ROOT=.*|WORKSPACE_ROOT=${WORKSPACE_ROOT}|" /etc/environment
+else
     echo "WORKSPACE_ROOT=${WORKSPACE_ROOT}" >> /etc/environment
 fi
 
@@ -241,8 +271,8 @@ fi
 cat > /etc/profile.d/agent-workspace.sh <<'EOF'
 # Each agent user has its own directory under WORKSPACE_ROOT, which is set in
 # /etc/environment. Set WORKSPACE for every login shell, interactive or not.
-if [ -d "${WORKSPACE_ROOT:-/workspace}/$(id -un)" ]; then
-    export WORKSPACE="${WORKSPACE_ROOT:-/workspace}/$(id -un)"
+if [ -d "${WORKSPACE_ROOT:-/agents/workspace}/$(id -un)" ]; then
+    export WORKSPACE="${WORKSPACE_ROOT:-/agents/workspace}/$(id -un)"
 
     # Apptainer keeps its layer cache in APPTAINER_CACHEDIR, and reads the
     # SINGULARITY_ name as well. Nextflow stores the images it pulls in
