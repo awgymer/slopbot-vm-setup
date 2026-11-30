@@ -11,6 +11,7 @@ The setup is split into three scripts. Run them in this order:
 | `scripts/install-system-tools.sh` | root | System-level tools that require a SUID binary (Apptainer), and the system timezone |
 | `scripts/setup-ubuntu-user.sh` | ubuntu | Sets up the interactive shell environment for the ubuntu user |
 | `scripts/setup-ai-user.sh` | root | Creates and hardens an agent user |
+| `scripts/remove-ai-user.sh` | root | Removes an agent user, and keeps its workspace unless told otherwise |
 
 The system tools must come first: the user tools need `unzip` and a C toolchain. The two user scripts do not depend on each other. The ubuntu one goes second because it installs the `setup-ai-user` and `become` shell functions, which make the agent step easier.
 
@@ -68,13 +69,24 @@ setup-ai-user claude
 - Installs Claude Code via native installer
 - Applies security hardening:
   - Disables unprivileged user namespaces, with `kernel.unprivileged_userns_clone` and the AppArmor keys `kernel.apparmor_restrict_unprivileged_userns` and `kernel.apparmor_restrict_unprivileged_unconfined`. Only the keys that the kernel has are written
-  - Blocks the cloud metadata endpoint (169.254.169.254) via nftables, for every agent user. Each agent has a file `/etc/nftables.d/90-agent-user-<username>.nft` that adds its UID to the blocked set. To remove an agent, delete its file and run `sudo nft delete element inet agentfilter agent_uids '{ <uid> }'`
+  - Blocks the cloud metadata endpoint (169.254.169.254) via nftables, for every agent user. Each agent has a file `/etc/nftables.d/90-agent-user-<username>.nft` that adds its UID to the blocked set. `remove-ai-user.sh` deletes the file and the set element — see [Removing an agent user](#removing-an-agent-user)
   - Denies cron and at access
   - Hides the processes of other users. `/proc` is mounted with `hidepid=invisible`, so an agent sees only its own processes in `ps`. Root and the `adm` group see everything, and `ubuntu` is added to `adm`. The setting is written to `/etc/fstab`, and a login that is already open picks up the group at the next login
   - Gives each agent a private `/tmp` and `/var/tmp`. `pam_namespace` mounts an instance of each over the real one for every session of a listed agent. Only agents are listed, in `/etc/security/namespace.d/agent-users.conf`, which the script rebuilds from the metadata files on every run. `ubuntu` and root keep the real directories and can look into an instance at `/tmp/.inst/<username>`. The module is added to `common-session` through a `pam-auth-update` profile
   - Gives the agent its own network namespace, so it cannot reach the local services of other agents or of the VM — see [Network namespaces](#network-namespaces)
 
 The script adds `ubuntu` to the agent's group. Log out and back in afterwards, so that your shell has the group and can reach the workspace.
+
+### Removing an agent user
+
+```bash
+sudo ./scripts/remove-ai-user.sh claude                    # keep the workspace
+sudo ./scripts/remove-ai-user.sh --purge-workspace bob     # delete the workspace too
+```
+
+Or, from anywhere, `remove-ai-user claude`. The script stops the agent's processes and removes the account, its home, its network namespace, and its entries in nftables, sudoers, `cron.deny`, `at.deny` and the `pam_namespace` user list. The dotfile sync state goes with the home. It refuses an account that `setup-ai-user.sh` did not make.
+
+The workspace is kept, and nothing in it is changed, unless `--purge-workspace` is given. Its files stay owned by the numeric IDs of the removed account, so only root can read them until an agent adopts them — see [Moving agents to a new VM](#moving-agents-to-a-new-vm).
 
 ## Shared tools (`install-user-tools.sh`)
 
@@ -97,7 +109,7 @@ All tools are installed to `~/.local/bin`, `~/.sdkman`, `~/.nvm`, or `~/.cargo` 
 |------|---------|
 | `.zshrc` | Main zsh config — tools, completions, p10k |
 | `.zaliases` | Shell and git aliases |
-| `.zfuncs` | Shell functions — `become`, plus the `setup-ai-user` and `sync-ai-user` wrappers |
+| `.zfuncs` | Shell functions — `become`, plus the `setup-ai-user`, `sync-ai-user` and `remove-ai-user` wrappers |
 | `.screenrc` | GNU screen config — scrollback, status bar, keybindings |
 | `.zlocal.example` | Template for machine-local secrets — copied to `~/.zlocal` automatically, never commit `~/.zlocal` |
 
@@ -200,6 +212,28 @@ The script does not take the workspace root over while anything other than agent
 
 To use a different root, give `AGENTS_ROOT` to the script: `sudo AGENTS_ROOT=/data ./scripts/setup-ai-user.sh claude`. The homes go in `<root>/home` and the workspaces in `<root>/workspace`. Every run writes `WORKSPACE_ROOT` to `/etc/environment`, so give the same value every time. An agent that exists keeps the home it has. The script warns when that home is not under `<root>/home`, and shows the `usermod` command that moves it.
 
+#### Moving agents to a new VM
+
+The volume at `/agents` can move to another VM, and the agents' work with it. The agent accounts start over: a new account, a new home, new tools and new credentials. Only the workspace is kept.
+
+Files are owned by numeric IDs, not names. A new VM gives `claude` whichever UID is free, so the files in the workspace belong to a number that is nobody, or somebody else. `setup-ai-user.sh` sees this and stops. `--adopt-workspace` tells it to give every file of the old owner to the new account:
+
+```bash
+sudo ./scripts/setup-ai-user.sh --adopt-workspace claude
+```
+
+Only files of the old owner change, so files that `ubuntu` made in the workspace keep theirs. The pass is over metadata, so it takes time in proportion to the number of files, not their size. The same flag brings back the workspace of an agent that `remove-ai-user.sh` removed.
+
+The steps, with one agent `claude`:
+
+1. On the old VM, run `remove-ai-user claude`. This removes the account and its home, and leaves the workspace. If the old VM is gone, skip this step
+2. Attach the volume to the new VM, add it to `/etc/fstab` at `/agents`, and mount it
+3. Run `install-system-tools.sh` and `setup-ubuntu-user.sh` as usual
+4. If step 1 was skipped, the old home is still on the volume. `setup-ai-user.sh` refuses to reuse it, since it holds the credentials of the old account: `sudo rm -rf /agents/home/claude`
+5. Run `sudo ./scripts/setup-ai-user.sh --adopt-workspace claude`
+
+Claude Code keys its project history by path, so sessions from the old VM do not show up under the new account. The workspace itself is complete.
+
 #### Non-interactive shells
 
 `~/.bashrc` returns early for a non-interactive shell, so `.bashrc.local` is only read by an interactive one. The PATH, the tools and `~/.bash_secrets` are in `.bash_tools`, which `.bash_profile` loads for every login shell. So `become claude claude -p "..."` and `become claude gh pr list` have the same tools and credentials as an interactive session. A shell that is neither a login shell nor interactive, such as `sudo -u claude bash -c ...`, has none of them.
@@ -247,10 +281,9 @@ To manage the namespaces:
 sudo agent-netns status                        # every agent, up or down, with its address
 sudo systemctl restart agent-netns@claude      # remake the namespace
 sudo systemctl disable --now agent-netns@bob   # remove it, now and at boot
-sudo rm /etc/slopbot/netns/bob                 # free the subnet of a removed agent
 ```
 
-`agent-netns down <username>` removes a namespace by hand, but the unit makes it again at the next boot.
+`agent-netns down <username>` removes a namespace by hand, but the unit makes it again at the next boot. `remove-ai-user.sh` disables the unit and frees the subnet of the agent in `/etc/slopbot/netns`.
 
 The subnet is `10.200.0.0/16` by default. If that clashes with your network, give `AGENT_NET_PREFIX` to the first run: `sudo AGENT_NET_PREFIX=10.201 ./scripts/setup-ai-user.sh claude`. The value is kept in `/etc/default/agent-netns` and wins after that.
 

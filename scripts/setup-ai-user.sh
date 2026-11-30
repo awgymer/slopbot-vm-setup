@@ -3,6 +3,12 @@
 # Sets up a locked-down, non-privileged user for running AI agents in a VM.
 # Run as a sudo-capable user:  sudo ./setup-ai-user.sh <username>
 #
+#   --adopt-workspace   Take over a workspace that belongs to other numeric
+#                       IDs, such as one from another VM, or from an account
+#                       that was removed and made again. Every file of the
+#                       old owner is given to the new account. See
+#                       remove-ai-user.sh for the other half.
+#
 # NOTE ON THREAT MODEL:
 #   This script reduces blast radius *inside* the VM. It does NOT make the
 #   account "unescapable" — that's a kernel/hypervisor property. Treat the VM
@@ -12,9 +18,26 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-USER_NAME="${1:-}"
+ADOPT_WORKSPACE=0
+USER_NAME=""
+for arg in "$@"; do
+    case "$arg" in
+        --adopt-workspace) ADOPT_WORKSPACE=1 ;;
+        -*)
+            echo "ERROR: unknown option '${arg}'" >&2
+            exit 2
+            ;;
+        *)
+            if [[ -n "$USER_NAME" ]]; then
+                echo "ERROR: one user name only" >&2
+                exit 2
+            fi
+            USER_NAME="$arg"
+            ;;
+    esac
+done
 if [[ -z "$USER_NAME" ]]; then
-    echo "Usage: sudo $(basename "$0") <username>" >&2
+    echo "Usage: sudo $(basename "$0") [--adopt-workspace] <username>" >&2
     exit 2
 fi
 if [[ ! "$USER_NAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
@@ -61,11 +84,23 @@ echo "==> Creating user"
 # root is: an agent can pass through it to its own home, but cannot list it
 # to see which other agents exist. Each home is 700, set further down. An
 # account that exists keeps the home it has, wherever that is.
+#
+# A new account gets a new home. A home that is there without an account is
+# one from another VM, or from an account that was removed by hand. It holds
+# the credentials and the tools of that account, so it is not reused, and
+# it is not deleted here either: that is a decision for a person.
 mkdir -p "$HOME_ROOT"
 chown root:root "$AGENTS_ROOT" "$HOME_ROOT"
 chmod 755 "$AGENTS_ROOT"
 chmod 751 "$HOME_ROOT"
 if ! id "$USER_NAME" &>/dev/null; then
+    if [[ -e "${HOME_ROOT}/${USER_NAME}" ]]; then
+        echo "ERROR: ${HOME_ROOT}/${USER_NAME} exists, but there is no user ${USER_NAME}." >&2
+        echo "       A home from another VM, or from a removed account, is not reused." >&2
+        echo "       Remove it, then run this script again:" >&2
+        echo "         rm -rf ${HOME_ROOT}/${USER_NAME}" >&2
+        exit 1
+    fi
     adduser --disabled-password --gecos "" --home "${HOME_ROOT}/${USER_NAME}" "$USER_NAME"
 fi
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
@@ -127,8 +162,9 @@ done < <(find "$WORKSPACE_ROOT" -mindepth 1 -maxdepth 1 2>/dev/null)
 if [[ -n "$STRAY" ]]; then
     echo "WARNING: ${WORKSPACE_ROOT} holds things that are not agent directories:" >&2
     printf '%s' "$STRAY" >&2
-    echo "         Leaving ${WORKSPACE_ROOT} as it is. Move them into" >&2
-    echo "         ${USER_WORKSPACE}/ and run this script again." >&2
+    echo "         Leaving ${WORKSPACE_ROOT} as it is. If these are the workspaces" >&2
+    echo "         of agents that do not exist on this VM yet, run this script for" >&2
+    echo "         each of them. Move anything else into ${USER_WORKSPACE}/." >&2
 else
     if id ubuntu &>/dev/null; then
         chown ubuntu:ubuntu "$WORKSPACE_ROOT"
@@ -160,6 +196,41 @@ OTHERS="$( {
 if [[ -n "$OTHERS" ]]; then
     echo "WARNING: group '${USER_GROUP}' has other members (${OTHERS})." >&2
     echo "         They will reach ${USER_WORKSPACE} as well." >&2
+fi
+
+# Files are owned by numbers, not names. A workspace from another VM, or
+# from an account that was removed and made again, belongs to the numbers
+# that the account had then, and the agent cannot read it. Giving every
+# file to the new account is a conscious step: --adopt-workspace.
+USER_UID="$(id -u "$USER_NAME")"
+if [[ -d "$USER_WORKSPACE" ]]; then
+    read -r OLD_UID OLD_GID < <(stat -c '%u %g' "$USER_WORKSPACE")
+    if [[ "$OLD_UID" != "$USER_UID" || "$OLD_GID" != "$USER_GID" ]]; then
+        OLD_OWNER="$(getent passwd "$OLD_UID" | cut -d: -f1 || true)"
+        OLD_GROUP="$(getent group "$OLD_GID" | cut -d: -f1 || true)"
+        echo "    ${USER_WORKSPACE} belongs to ${OLD_UID}:${OLD_GID}" \
+             "(${OLD_OWNER:-no user}:${OLD_GROUP:-no group} on this VM)." \
+             "${USER_NAME} is ${USER_UID}:${USER_GID}."
+        if (( ! ADOPT_WORKSPACE )); then
+            echo "ERROR: ${USER_NAME} does not own its workspace." >&2
+            echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
+            echo "       another, give them to this account:" >&2
+            echo "         $(basename "$0") --adopt-workspace ${USER_NAME}" >&2
+            exit 1
+        fi
+        echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"
+        # --from touches only the files of the old owner, so a file that
+        # ubuntu made in the workspace keeps its owner. chown -R does not
+        # follow symlinks: a link that points outside the workspace changes
+        # itself, not what it points to. The pass is over metadata only, so
+        # the time it takes depends on the number of files, not their size.
+        if [[ "$OLD_UID" != "$USER_UID" ]]; then
+            chown -R --from="$OLD_UID" "$USER_UID" "$USER_WORKSPACE"
+        fi
+        if [[ "$OLD_GID" != "$USER_GID" ]]; then
+            chown -R --from=":${OLD_GID}" ":${USER_GID}" "$USER_WORKSPACE"
+        fi
+    fi
 fi
 
 mkdir -p "$USER_WORKSPACE"
