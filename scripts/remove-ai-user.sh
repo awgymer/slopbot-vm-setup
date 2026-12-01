@@ -4,6 +4,8 @@
 # the hardening. Run as a sudo-capable user:
 #
 #   sudo ./remove-ai-user.sh <username>                      Keep the workspace
+#   sudo ./remove-ai-user.sh --keep-dotfiles <username>      Keep the workspace and
+#                                                            the dotfile changes
 #   sudo ./remove-ai-user.sh --purge-workspace <username>    Delete the workspace too
 #
 # The account, its home, its network namespace, and its entries in nftables,
@@ -16,13 +18,22 @@
 #
 #   sudo ./setup-ai-user.sh --adopt-workspace <username>
 #
+# --keep-dotfiles exports the local changes to the distributed dotfiles, and
+# the files filled in from templates such as .bash_secrets, before the home
+# goes. sync-ai-user.sh --export does the work. The export sits in
+# <agents root>/state/<username>/dotfiles, which is root's, and
+# setup-ai-user.sh imports it when it makes the account again.
+#
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PURGE=0
+KEEP_DOTFILES=0
 USER_NAME=""
 for arg in "$@"; do
     case "$arg" in
         --purge-workspace) PURGE=1 ;;
+        --keep-dotfiles) KEEP_DOTFILES=1 ;;
         -*)
             echo "ERROR: unknown option '${arg}'" >&2
             exit 2
@@ -37,11 +48,15 @@ for arg in "$@"; do
     esac
 done
 if [[ -z "$USER_NAME" ]]; then
-    echo "Usage: sudo $(basename "$0") [--purge-workspace] <username>" >&2
+    echo "Usage: sudo $(basename "$0") [--keep-dotfiles] [--purge-workspace] <username>" >&2
     exit 2
 fi
 if [[ ! "$USER_NAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
     echo "ERROR: '${USER_NAME}' is not a valid user name" >&2
+    exit 2
+fi
+if (( PURGE && KEEP_DOTFILES )); then
+    echo "ERROR: --purge-workspace and --keep-dotfiles do not go together" >&2
     exit 2
 fi
 if [[ $EUID -ne 0 ]]; then
@@ -58,6 +73,9 @@ else
     WORKSPACE_ROOT="${WORKSPACE_ROOT:-/agents/workspace}"
 fi
 USER_WORKSPACE="${WORKSPACE_ROOT}/${USER_NAME}"
+STATE_ROOT="$(dirname "$WORKSPACE_ROOT")/state"
+USER_STATE="${STATE_ROOT}/${USER_NAME}"
+DOTFILES_EXPORT="${USER_STATE}/dotfiles"
 
 NFT_FILE="/etc/nftables.d/90-agent-user-${USER_NAME}.nft"
 SUDOERS_FILE="/etc/sudoers.d/90-agent-user-${USER_NAME}"
@@ -105,6 +123,22 @@ if (( USER_EXISTS )); then
             sleep 1
         done
         pkill -KILL -u "$USER_NAME" 2>/dev/null || true
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Dotfiles
+#
+# An export from an earlier removal goes, whether or not a new one is made,
+# so that what setup-ai-user.sh imports is from this account and no other.
+# ---------------------------------------------------------------------------
+rm -rf "$DOTFILES_EXPORT"
+if (( KEEP_DOTFILES )); then
+    if (( USER_EXISTS )); then
+        install -d -m 700 -o root -g root "$STATE_ROOT" "$USER_STATE"
+        bash "${SCRIPT_DIR}/sync-ai-user.sh" --export "$DOTFILES_EXPORT" "$USER_NAME"
+    else
+        echo "WARNING: --keep-dotfiles: there is no home to export from" >&2
     fi
 fi
 
@@ -187,6 +221,14 @@ fi
 # ---------------------------------------------------------------------------
 # Workspace
 # ---------------------------------------------------------------------------
+if (( PURGE )); then
+    rm -rf "$USER_STATE"
+elif [[ -d "$DOTFILES_EXPORT" ]]; then
+    echo "==> Keeping the dotfile changes in ${DOTFILES_EXPORT}"
+    echo "    setup-ai-user.sh imports them when it makes ${USER_NAME} again."
+fi
+rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
+
 if [[ -d "$USER_WORKSPACE" ]]; then
     if (( PURGE )); then
         echo "==> Deleting the workspace ${USER_WORKSPACE}"

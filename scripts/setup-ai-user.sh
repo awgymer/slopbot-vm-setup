@@ -361,6 +361,18 @@ EOF
 # which is mode 700. The sync script backs up any local changes.
 bash "${SCRIPT_DIR}/sync-ai-user.sh" "$USER_NAME"
 
+# remove-ai-user.sh --keep-dotfiles leaves the local dotfile changes of an
+# earlier account of this name here, on this VM or another. The import puts
+# the files filled in from templates in place, and the changed repo dotfiles
+# in a backup folder, as the sync does with a local change. The export goes
+# once it is imported.
+DOTFILES_EXPORT="${AGENTS_ROOT}/state/${USER_NAME}/dotfiles"
+if [[ -d "$DOTFILES_EXPORT" ]]; then
+    bash "${SCRIPT_DIR}/sync-ai-user.sh" --import "$DOTFILES_EXPORT" "$USER_NAME"
+    rm -rf "$DOTFILES_EXPORT"
+    rmdir --ignore-fail-on-non-empty "${AGENTS_ROOT}/state/${USER_NAME}" "${AGENTS_ROOT}/state" 2>/dev/null || true
+fi
+
 # ---------------------------------------------------------------------------
 # User-scoped tools (SDKMAN!, Java, uv, Nextflow, gh, nvm, Node, Rust)
 # ---------------------------------------------------------------------------

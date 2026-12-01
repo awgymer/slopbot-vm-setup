@@ -31,7 +31,17 @@
 # ~/.config/git/config, which git also reads.
 #
 # Options:
-#   --dry-run   Report what would happen, and change nothing.
+#   --dry-run         Report what would happen, and change nothing.
+#   --export <dir>    Copy the local changes to the distributed dotfiles into
+#                     <dir>, and install nothing. Nothing else in the home is
+#                     read. A new account, on this VM or another, takes them
+#                     with --import. remove-ai-user.sh --keep-dotfiles uses
+#                     this before it deletes the home.
+#   --import <dir>    Take the changes that --export wrote. A file filled in
+#                     from a template, such as .bash_secrets, goes into the
+#                     home as it is. A changed repo dotfile goes to a backup
+#                     folder with its .base, as a sync puts a local change,
+#                     for a diff or merge. Nothing else is installed.
 #
 set -euo pipefail
 
@@ -42,29 +52,49 @@ USER_HOME=""
 SRC_DIR="${REPO_DIR}/dotfiles-ai"
 BACKUP_KEEP=2
 
+USAGE="Usage: sudo $(basename "$0") [--dry-run] [--export <dir> | --import <dir>] <username>"
 DRY_RUN=0
-for arg in "$@"; do
-    case "$arg" in
+EXPORT_DIR=""
+IMPORT_DIR=""
+while (( $# )); do
+    case "$1" in
         --dry-run) DRY_RUN=1 ;;
+        --export|--import)
+            if [[ -z "${2:-}" ]]; then
+                echo "ERROR: $1 needs a directory" >&2
+                exit 2
+            fi
+            if [[ "$1" == --export ]]; then
+                EXPORT_DIR="$2"
+            else
+                IMPORT_DIR="$2"
+            fi
+            shift
+            ;;
         -h|--help)
-            echo "Usage: sudo $(basename "$0") [--dry-run] <username>"
+            echo "$USAGE"
             exit 0
             ;;
         -*)
-            echo "ERROR: unknown option '${arg}'" >&2
+            echo "ERROR: unknown option '$1'" >&2
             exit 2
             ;;
         *)
             if [[ -n "$USER_NAME" ]]; then
-                echo "ERROR: give one user name, not '${USER_NAME}' and '${arg}'" >&2
+                echo "ERROR: give one user name, not '${USER_NAME}' and '$1'" >&2
                 exit 2
             fi
-            USER_NAME="$arg"
+            USER_NAME="$1"
             ;;
     esac
+    shift
 done
 if [[ -z "$USER_NAME" ]]; then
-    echo "ERROR: give the user name — $(basename "$0") [--dry-run] <username>" >&2
+    echo "ERROR: give the user name — ${USAGE}" >&2
+    exit 2
+fi
+if [[ -n "$EXPORT_DIR" && -n "$IMPORT_DIR" ]]; then
+    echo "ERROR: --export and --import do not go together" >&2
     exit 2
 fi
 
@@ -162,6 +192,162 @@ install_dotfile() {
     install -D -m 600 "$src" "$last"
     echo "    ${dest} (${note})"
 }
+
+# ---------------------------------------------------------------------------
+# Export: copy the local changes to the distributed dotfiles out of the home,
+# for a new account on this VM or another. Nothing else in the home is read.
+#
+#   backup/<rel>         A repo dotfile that differs from the version
+#   backup/<rel>.base    installed last, and from the repo. The .base is the
+#                        version it was changed from, or the repo version
+#                        when no copy was kept.
+#   install/<rel>        A file made from an .example template, such as
+#                        .bash_secrets, that differs from the template.
+#
+# The reads run as the agent, as everywhere here. The writes are root's, so
+# the directory must be out of the agent's reach: a symlink that the agent
+# put on the path would send the files elsewhere. Every directory on the
+# path that exists must be root's, and writable by root alone. That rules
+# out the home, the workspace and /tmp by what they are, not by their names.
+# ---------------------------------------------------------------------------
+check_root_only_path() {
+    local canon prefix="" comp owner mode
+    local -a parts
+    canon="$(realpath -m -- "$1")"
+    IFS=/ read -ra parts <<< "${canon#/}"
+    for comp in "${parts[@]}"; do
+        prefix="${prefix}/${comp}"
+        [[ -e "$prefix" ]] || break
+        read -r owner mode < <(stat -c '%u %a' -- "$prefix")
+        # The last two octal digits are group and other. 2, 3, 6 and 7 have
+        # the write bit.
+        if [[ "$owner" != 0 || "$mode" =~ [2367][0-7]$ || "$mode" =~ [2367]$ ]]; then
+            echo "ERROR: ${prefix} is not root's alone (owner ${owner}, mode ${mode})." >&2
+            echo "       Root writes the export, so every directory on the way to it" >&2
+            echo "       must be root's and not writable by group or others." >&2
+            exit 2
+        fi
+    done
+}
+
+export_dotfiles() {
+    local dir="$1" src rel dest last base count=0
+
+    if [[ "$dir" != /* ]]; then
+        echo "ERROR: --export needs an absolute path" >&2
+        exit 2
+    fi
+    check_root_only_path "$dir"
+    if [[ -e "$dir" && -n "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+        echo "ERROR: ${dir} exists and is not empty" >&2
+        exit 1
+    fi
+    umask 077
+    (( DRY_RUN )) || install -d -m 700 -o root -g root "$dir"
+
+    echo "==> Exporting the local dotfile changes of ${USER_NAME} to ${dir}"
+    while IFS= read -r src; do
+        rel="${src#"${SRC_DIR}"/}"
+        dest="${USER_HOME}/${rel}"
+        last="${STATE_DIR}/${rel}"
+        as_user test -f "$dest" || continue
+        # The same as the repo: nothing to carry.
+        as_user cmp -s - "$dest" < "$src" && continue
+        # The same as the version installed last: only out of date.
+        [[ -f "$last" ]] && as_user cmp -s - "$dest" < "$last" && continue
+        base="$last"
+        [[ -f "$base" ]] || base="$src"
+        count=$((count + 1))
+        if (( DRY_RUN )); then
+            echo "    ~/${rel} (local changes — would export)"
+            continue
+        fi
+        mkdir -p "$(dirname "${dir}/backup/${rel}")"
+        as_user cat -- "$dest" > "${dir}/backup/${rel}"
+        cp "$base" "${dir}/backup/${rel}.base"
+        echo "    ~/${rel} (local changes)"
+    done < <(find "$SRC_DIR" -type f ! -name "*.example" | sort)
+
+    while IFS= read -r src; do
+        rel="${src#"${SRC_DIR}"/}"
+        rel="${rel%.example}"
+        dest="${USER_HOME}/${rel}"
+        as_user test -f "$dest" || continue
+        # Still the template: nothing was filled in.
+        as_user cmp -s - "$dest" < "$src" && continue
+        count=$((count + 1))
+        if (( DRY_RUN )); then
+            echo "    ~/${rel} (filled in from the template — would export)"
+            continue
+        fi
+        mkdir -p "$(dirname "${dir}/install/${rel}")"
+        as_user cat -- "$dest" > "${dir}/install/${rel}"
+        echo "    ~/${rel} (filled in from the template)"
+    done < <(find "$SRC_DIR" -type f -name "*.example" | sort)
+
+    if (( ! count )); then
+        echo "    (no local changes to export)"
+        (( DRY_RUN )) || rmdir "$dir"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Import: take what --export wrote. The files from templates go into the
+# home as they are, over the copies made from the templates. The changed
+# repo dotfiles go to a dated backup folder, as a sync puts a local change,
+# and the diff commands are listed. The home must already have its dotfiles,
+# so run this after a sync. The export is left where it is.
+# ---------------------------------------------------------------------------
+import_dotfiles() {
+    local dir="$1" f rel bdir="${BACKUP_DIR}-imported" count=0
+
+    if [[ ! -d "$dir" ]]; then
+        echo "ERROR: no export at ${dir}" >&2
+        exit 1
+    fi
+
+    if [[ -d "${dir}/install" ]]; then
+        echo "==> Installing the files of ${USER_NAME} from ${dir}/install"
+        while IFS= read -r f; do
+            rel="${f#"${dir}/install/"}"
+            count=$((count + 1))
+            if (( DRY_RUN )); then
+                echo "    ~/${rel} (would install)"
+                continue
+            fi
+            as_user mkdir -p "$(dirname "${USER_HOME}/${rel}")"
+            write_as_user "${USER_HOME}/${rel}" 600 < "$f"
+            echo "    ~/${rel} (installed)"
+        done < <(find "${dir}/install" -type f | sort)
+    fi
+
+    if [[ -d "${dir}/backup" ]]; then
+        echo "==> Putting the local changes from ${dir}/backup in ${bdir}"
+        while IFS= read -r f; do
+            rel="${f#"${dir}/backup/"}"
+            count=$((count + 1))
+            if (( DRY_RUN )); then
+                echo "    ~/${rel} (would be put in the backup folder)"
+                continue
+            fi
+            as_user mkdir -p "$(dirname "${bdir}/${rel}")"
+            write_as_user "${bdir}/${rel}" 644 < "$f"
+            [[ "$rel" == *.base ]] || echo "    diff ${bdir}/${rel} ${USER_HOME}/${rel}"
+        done < <(find "${dir}/backup" -type f | sort)
+        (( DRY_RUN )) || echo "    Each <file>.base is the version your changes were made to."
+    fi
+
+    (( count )) || echo "    (nothing in ${dir})"
+}
+
+if [[ -n "$EXPORT_DIR" ]]; then
+    export_dotfiles "$EXPORT_DIR"
+    exit 0
+fi
+if [[ -n "$IMPORT_DIR" ]]; then
+    import_dotfiles "$IMPORT_DIR"
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # The repo's git settings moved from ~/.gitconfig to ~/.config/git/config. On

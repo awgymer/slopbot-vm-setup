@@ -58,8 +58,11 @@ setup-ai-user() { _slopbot_run setup-ai-user.sh "$@" }
 #   sync-ai-user bob
 sync-ai-user() { _slopbot_run sync-ai-user.sh "$@" }
 
-# Remove an agent user. The workspace is kept unless --purge-workspace is given.
+# Remove an agent user. The workspace is kept unless --purge-workspace is
+# given. --keep-dotfiles saves the dotfile changes for the next account of
+# the name.
 #   remove-ai-user claude
+#   remove-ai-user --keep-dotfiles claude
 #   remove-ai-user --purge-workspace bob
 remove-ai-user() { _slopbot_run remove-ai-user.sh "$@" }
 
