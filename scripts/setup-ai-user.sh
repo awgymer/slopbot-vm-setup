@@ -3,11 +3,11 @@
 # Sets up a locked-down, non-privileged user for running AI agents in a VM.
 # Run as a sudo-capable user:  sudo ./setup-ai-user.sh <username>
 #
-#   --adopt-workspace   Take over a workspace that belongs to other numeric
-#                       IDs, such as one from another VM, or from an account
-#                       that was removed and made again. Every file of the
-#                       old owner is given to the new account. See
-#                       remove-ai-user.sh for the other half.
+#   --adopt-workspace   Take over a workspace that is not this account's, such
+#                       as one from another VM, or one that remove-ai-user.sh
+#                       kept and gave to root. Every file in it is given to
+#                       the new account. See remove-ai-user.sh for the other
+#                       half.
 #
 # NOTE ON THREAT MODEL:
 #   This script reduces blast radius *inside* the VM. It does NOT make the
@@ -54,7 +54,22 @@ fi
 # shellcheck source=lib/agent-paths.sh
 source "${SCRIPT_DIR}/lib/agent-paths.sh"
 resolve_agents_root
+check_recorded_root
 set_agent_paths "$USER_NAME"
+
+# The script gives the root to root:root, mode 755. A directory that exists
+# and is somebody else's, or is open to group or others, such as /tmp or a
+# home, is a wrong value and not one to change.
+if [[ -e "$AGENTS_ROOT" ]]; then
+    read -r ROOT_OWNER ROOT_PERMS < <(stat -c '%u %A' "$AGENTS_ROOT")
+    if [[ "$ROOT_OWNER" != 0 || "$ROOT_PERMS" != d????-??-? ]]; then
+        echo "ERROR: ${AGENTS_ROOT} is not a directory of root alone" \
+             "(owner ${ROOT_OWNER}, ${ROOT_PERMS})." >&2
+        echo "       The agents root must be a new path, or a directory that is" >&2
+        echo "       root's and not writable by group or others." >&2
+        exit 2
+    fi
+fi
 
 # The first two octets of the agent networks: each agent gets one /24 under
 # this /16. Change it if it clashes with your VPC. The value of the first
@@ -90,12 +105,42 @@ mkdir -p "$HOME_ROOT"
 chown root:root "$AGENTS_ROOT" "$HOME_ROOT"
 chmod 755 "$AGENTS_ROOT"
 chmod 751 "$HOME_ROOT"
+
+# A workspace from another VM belongs to the numeric IDs that its account
+# had there. A new account gets the lowest free UID, so the next agent made
+# here could get those IDs, and the workspace with them. Lock each workspace
+# that has no account and whose owner or group is no one on this VM, before
+# any account is made. remove-ai-user.sh locks the workspace that it keeps
+# in the same way. The workspace of this agent is left for the adoption.
+if [[ -d "$WORKSPACE_ROOT" ]]; then
+    while IFS= read -r entry; do
+        name="$(basename "$entry")"
+        [[ "$name" == "lost+found" || "$name" == "$USER_NAME" ]] && continue
+        id "$name" &>/dev/null && continue
+        read -r ENTRY_UID ENTRY_GID < <(stat -c '%u %g' "$entry")
+        if ! getent passwd "$ENTRY_UID" >/dev/null || ! getent group "$ENTRY_GID" >/dev/null; then
+            echo "    Locking ${entry}: there is no user ${name}, and its owner" \
+                 "${ENTRY_UID}:${ENTRY_GID} is no one on this VM"
+            lock_workspace "$entry"
+        fi
+    done < <(find "$WORKSPACE_ROOT" -mindepth 1 -maxdepth 1 -type d)
+fi
+
 if ! id "$USER_NAME" &>/dev/null; then
     if [[ -e "${HOME_ROOT}/${USER_NAME}" ]]; then
         echo "ERROR: ${HOME_ROOT}/${USER_NAME} exists, but there is no user ${USER_NAME}." >&2
         echo "       A home from another VM, or from a removed account, is not reused." >&2
         echo "       Remove it, then run this script again:" >&2
         echo "         rm -rf ${HOME_ROOT}/${USER_NAME}" >&2
+        exit 1
+    fi
+    # Stop before the account is made, not after: an account that is made
+    # and then left without the hardening is worse than none.
+    if [[ -d "$USER_WORKSPACE" ]] && (( ! ADOPT_WORKSPACE )); then
+        echo "ERROR: ${USER_WORKSPACE} exists, but there is no user ${USER_NAME}." >&2
+        echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
+        echo "       another, give them to the new account:" >&2
+        echo "         $(basename "$0") --adopt-workspace ${USER_NAME}" >&2
         exit 1
     fi
     adduser --disabled-password --gecos "" --home "${HOME_ROOT}/${USER_NAME}" "$USER_NAME"
@@ -195,10 +240,10 @@ if [[ -n "$OTHERS" ]]; then
     echo "         They will reach ${USER_WORKSPACE} as well." >&2
 fi
 
-# Files are owned by numbers, not names. A workspace from another VM, or
-# from an account that was removed and made again, belongs to the numbers
-# that the account had then, and the agent cannot read it. Giving every
-# file to the new account is a conscious step: --adopt-workspace.
+# Files are owned by numbers, not names. A workspace from another VM belongs
+# to the numbers that the account had there, and one that remove-ai-user.sh
+# kept belongs to root. The agent cannot read either. Giving every file to
+# the new account is a conscious step: --adopt-workspace.
 USER_UID="$(id -u "$USER_NAME")"
 if [[ -d "$USER_WORKSPACE" ]]; then
     read -r OLD_UID OLD_GID < <(stat -c '%u %g' "$USER_WORKSPACE")
@@ -216,17 +261,12 @@ if [[ -d "$USER_WORKSPACE" ]]; then
             exit 1
         fi
         echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"
-        # --from touches only the files of the old owner, so a file that
-        # ubuntu made in the workspace keeps its owner. chown -R does not
-        # follow symlinks: a link that points outside the workspace changes
-        # itself, not what it points to. The pass is over metadata only, so
-        # the time it takes depends on the number of files, not their size.
-        if [[ "$OLD_UID" != "$USER_UID" ]]; then
-            chown -R --from="$OLD_UID" "$USER_UID" "$USER_WORKSPACE"
-        fi
-        if [[ "$OLD_GID" != "$USER_GID" ]]; then
-            chown -R --from=":${OLD_GID}" ":${USER_GID}" "$USER_WORKSPACE"
-        fi
+        # Every file goes to the new account, whoever had it before. chown -R
+        # does not follow symlinks: a link that points outside the workspace
+        # changes itself, not what it points to. The pass is over metadata
+        # only, so the time it takes depends on the number of files, not
+        # their size.
+        chown -R "${USER_UID}:${USER_GID}" "$USER_WORKSPACE"
     fi
 fi
 

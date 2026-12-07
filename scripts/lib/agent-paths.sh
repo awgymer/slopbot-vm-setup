@@ -9,6 +9,9 @@
 #                                STATE_ROOT
 #   set_agent_paths <username>   sets the paths of one agent
 #
+# setup-ai-user.sh and remove-ai-user.sh also call check_recorded_root, since
+# they act on the workspaces.
+#
 # agent-netns.sh is installed to /usr/local/sbin and runs at boot with no
 # repo present, so it keeps its own copy of NETNS_CONF_DIR.
 
@@ -50,6 +53,46 @@ resolve_agents_root() {
     WORKSPACE_ROOT="${AGENTS_ROOT}/workspace"
     HOME_ROOT="${AGENTS_ROOT}/home"
     STATE_ROOT="${AGENTS_ROOT}/state"
+}
+
+# ---------------------------------------------------------------------------
+# Stop when /etc/environment records a workspace root other than the one in
+# use. That is a VM from before the agents root, with WORKSPACE_ROOT=/workspace,
+# or an override that does not agree with an earlier run. To go on would give
+# each agent a new, empty workspace and leave its files where they were.
+# resolve_agents_root must have run.
+# ---------------------------------------------------------------------------
+check_recorded_root() {
+    local recorded
+    recorded="$(sed -n 's/^WORKSPACE_ROOT=//p' /etc/environment 2>/dev/null | tail -1)"
+    if [[ -z "$recorded" || "${recorded%/}" == "$WORKSPACE_ROOT" ]]; then
+        return
+    fi
+    echo "ERROR: /etc/environment has WORKSPACE_ROOT=${recorded}, but the workspaces" >&2
+    echo "       go in ${WORKSPACE_ROOT}. The agents of this VM use ${recorded}." >&2
+    echo "       To move them, stop the agents, then for each agent:" >&2
+    echo "         mkdir -p ${WORKSPACE_ROOT}" >&2
+    echo "         mv ${recorded%/}/<username> ${WORKSPACE_ROOT}/<username>" >&2
+    echo "       Then remove the old record, and run this script again:" >&2
+    echo "         sed -i '/^WORKSPACE_ROOT=/d' /etc/environment" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Lock a workspace that has no account: everything in it goes to root, and
+# the top directory to mode 700. A new account gets the lowest free UID, so
+# files that keep the IDs of an account that is gone would belong to the
+# next agent made. setup-ai-user.sh --adopt-workspace gives the files to the
+# new account of the name.
+#   lock_workspace <dir>
+# ---------------------------------------------------------------------------
+lock_workspace() {
+    # The top directory first, so that the workspace is closed while the
+    # pass over its files runs. g-s is explicit: chmod keeps the setgid bit
+    # of a directory otherwise.
+    chown root:root "$1"
+    chmod u=rwx,go=,g-s "$1"
+    chown -R root:root "$1"
 }
 
 # ---------------------------------------------------------------------------

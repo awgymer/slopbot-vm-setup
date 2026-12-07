@@ -87,7 +87,7 @@ sudo ./scripts/remove-ai-user.sh --purge-workspace bob       # delete the worksp
 
 Or, from anywhere, `remove-ai-user claude`. The script stops the agent's processes and removes the account, its home, its network namespace, and its entries in nftables, sudoers, `cron.deny`, `at.deny` and the `pam_namespace` user list. The dotfile sync state goes with the home. It refuses an account that `setup-ai-user.sh` did not make.
 
-The workspace is kept, and nothing in it is changed, unless `--purge-workspace` is given. Its files stay owned by the numeric IDs of the removed account, so only root can read them until an agent adopts them — see [Moving agents to a new VM](#moving-agents-to-a-new-vm).
+The workspace is kept unless `--purge-workspace` is given. Its content is not changed, but the script gives every file in it to root, and sets the top directory to mode 700. A new account gets the lowest free UID, so files that kept the IDs of the removed account would belong to the next agent made. Only root can read the workspace until an agent adopts it — see [Moving agents to a new VM](#moving-agents-to-a-new-vm).
 
 The home always goes. `--keep-dotfiles` saves two things from it first: the local changes to the dotfiles that this repo distributes, and the files filled in from templates, such as `~/.bash_secrets`. Nothing else in the home is read. The export is kept in `/agents/state/<username>/dotfiles`, which is root's, and `setup-ai-user.sh` imports it when it makes the account again — see [Carrying dotfile changes to a new account](#carrying-dotfile-changes-to-a-new-account).
 
@@ -231,24 +231,43 @@ The script does not take the workspace root over while anything other than agent
 
 To use a different root, give `AGENTS_ROOT` to the script: `sudo AGENTS_ROOT=/data ./scripts/setup-ai-user.sh claude`. The homes go in `<root>/home` and the workspaces in `<root>/workspace`. The first run writes `WORKSPACE_ROOT` to `/etc/environment`, and later runs of every agent script read the root back from it, so the override is needed once. An agent that exists keeps the home it has. The script warns when that home is not under `<root>/home`, and shows the `usermod` command that moves it.
 
+The root must be a new path, or a directory that is root's and not writable by group or others. The script stops for any other directory, such as `/tmp` or a home, and changes nothing.
+
+#### A VM set up by an earlier version
+
+An earlier version kept the workspaces in `/workspace`, and recorded `WORKSPACE_ROOT=/workspace` in `/etc/environment`. `setup-ai-user.sh` and `remove-ai-user.sh` stop when the recorded root is not the one in use, so that no agent gets a new, empty workspace while its files stay in the old one. The same check stops an `AGENTS_ROOT` that does not agree with an earlier run.
+
+To move the workspaces, stop the agents first. Then move each workspace, remove the old record, and run the setup again for each agent:
+
+```bash
+sudo mkdir -p /agents/workspace
+sudo mv /workspace/claude /agents/workspace/claude
+sudo sed -i '/^WORKSPACE_ROOT=/d' /etc/environment
+sudo ./scripts/setup-ai-user.sh claude
+```
+
+A move on the same filesystem keeps the owner of each file. If `/agents` is a different volume, `mv` copies the files as root and keeps the owners as well.
+
 #### Moving agents to a new VM
 
 The volume at `/agents` can move to another VM, and the agents' work with it. The agent accounts start over: a new account, a new home and new tools. The workspace is kept, and with `--keep-dotfiles` the dotfile changes and `~/.bash_secrets` as well.
 
-Files are owned by numeric IDs, not names. A new VM gives `claude` whichever UID is free, so the files in the workspace belong to a number that is nobody, or somebody else. `setup-ai-user.sh` sees this and stops. `--adopt-workspace` tells it to give every file of the old owner to the new account:
+Files are owned by numeric IDs, not names. A new VM gives `claude` whichever UID is free, so the files in the workspace belong to a number that is nobody, or somebody else. `setup-ai-user.sh` sees this and stops, before it makes the account. `--adopt-workspace` tells it to give every file in the workspace to the new account:
 
 ```bash
 sudo ./scripts/setup-ai-user.sh --adopt-workspace claude
 ```
 
-Only files of the old owner change, so files that `ubuntu` made in the workspace keep theirs. The pass is over metadata, so it takes time in proportion to the number of files, not their size. The same flag brings back the workspace of an agent that `remove-ai-user.sh` removed.
+Every file changes owner, also the files that `ubuntu` made in the workspace. `ubuntu` keeps its access through the group of the agent. The pass is over metadata, so it takes time in proportion to the number of files, not their size. The same flag brings back the workspace of an agent that `remove-ai-user.sh` removed, which belongs to root.
+
+A workspace on the volume whose agent has no account yet is a risk until it is adopted: the next account made could get the numeric IDs of its files. Each run of `setup-ai-user.sh` locks such a workspace before it makes an account. It gives the files to root and sets the top directory to mode 700, as `remove-ai-user.sh` does, when the owner or the group of the directory is no one on the VM.
 
 The steps, with one agent `claude`:
 
 1. On the old VM, run `remove-ai-user --keep-dotfiles claude`, or `remove-ai-user claude` to carry the workspace alone. This removes the account and its home, and leaves the workspace and the export on the volume. If the old VM is gone, skip this step
 2. Attach the volume to the new VM, add it to `/etc/fstab` at `/agents`, and mount it
 3. Run `install-system-tools.sh` and `setup-ubuntu-user.sh` as usual
-4. If step 1 was skipped, the old home is still on the volume. `setup-ai-user.sh` refuses to reuse it, since it holds the credentials of the old account: `sudo rm -rf /agents/home/claude`. The dotfile changes in it cannot be exported without the old VM, since the export compares against the sync state on its boot disk
+4. If step 1 was skipped, the old home is still on the volume. `setup-ai-user.sh` refuses to reuse it, since it holds the credentials of the old account: `sudo rm -rf /agents/home/claude`. The dotfile changes in it cannot be exported without the old VM, since the export compares against the sync state on its boot disk. To keep the credentials, copy `~/.bash_secrets` out first, with `sudo cp /agents/home/claude/.bash_secrets /root/`. After step 5, put it back with `sudo install -m 600 -o claude -g claude /root/.bash_secrets /agents/home/claude/.bash_secrets`, then delete the copy
 5. Run `sudo ./scripts/setup-ai-user.sh --adopt-workspace claude`. With an export on the volume, `~/.bash_secrets` is in place afterwards, and the changed dotfiles are in `~/.dotfile-backups/` for a diff or merge
 
 Claude Code keys its project history by path, so sessions from the old VM do not show up under the new account. The workspace itself is complete.

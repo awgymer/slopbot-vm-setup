@@ -211,8 +211,9 @@ install_dotfile() {
 # The reads run as the agent, as everywhere here. The writes are root's, so
 # the directory must be out of the agent's reach: a symlink that the agent
 # put on the path would send the files elsewhere. Every directory on the
-# path that exists must be root's, and writable by root alone. That rules
-# out the home, the workspace and /tmp by what they are, not by their names.
+# path that exists must be owned by root, with no write bit for group or
+# others. That rules out the home, the workspace and /tmp by what they are,
+# not by their names. ACLs are not examined.
 # ---------------------------------------------------------------------------
 check_root_only_path() {
     local canon prefix="" comp owner mode
@@ -226,7 +227,7 @@ check_root_only_path() {
         # The last two octal digits are group and other. 2, 3, 6 and 7 have
         # the write bit.
         if [[ "$owner" != 0 || "$mode" =~ [2367][0-7]$ || "$mode" =~ [2367]$ ]]; then
-            echo "ERROR: ${prefix} is not root's alone (owner ${owner}, mode ${mode})." >&2
+            echo "ERROR: ${prefix} is open to others than root (owner ${owner}, mode ${mode})." >&2
             echo "       Root writes the export, so every directory on the way to it" >&2
             echo "       must be root's and not writable by group or others." >&2
             exit 2

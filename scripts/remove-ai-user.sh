@@ -12,8 +12,10 @@
 # sudoers, cron.deny, at.deny and the pam_namespace user list are removed.
 # The dotfile sync state in /var/lib/slopbot goes with the home.
 #
-# The workspace is kept, with its files untouched, unless --purge-workspace is given.
-# Its files stay owned by the numeric IDs of the removed account. To make the
+# The workspace is kept unless --purge-workspace is given. Its content is not
+# changed, but every file in it goes to root, and the top directory to mode
+# 700. A new account gets the lowest free UID, so files that kept the IDs of
+# the removed account would belong to the next agent made. To make the
 # account again and give it the files back:
 #
 #   sudo ./setup-ai-user.sh --adopt-workspace <username>
@@ -69,6 +71,7 @@ fi
 # shellcheck source=lib/agent-paths.sh
 source "${SCRIPT_DIR}/lib/agent-paths.sh"
 resolve_agents_root
+check_recorded_root
 set_agent_paths "$USER_NAME"
 
 # Only an account that setup-ai-user.sh made is removed. The nftables file
@@ -86,7 +89,6 @@ if id "$USER_NAME" &>/dev/null; then
         exit 1
     fi
     USER_UID="$(id -u "$USER_NAME")"
-    USER_GID="$(id -g "$USER_NAME")"
     USER_GROUP="$(id -gn "$USER_NAME")"
     USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 elif [[ ! -e "$NFT_FILE" && ! -e "$SUDOERS_FILE" && ! -e "$NETNS_CONF" && ! -d "$STATE_DIR" ]]; then
@@ -210,7 +212,9 @@ if [[ -d "$USER_WORKSPACE" ]]; then
         rm -rf "$USER_WORKSPACE"
     else
         echo "==> Keeping the workspace ${USER_WORKSPACE}"
-        echo "    Its files keep their owner${USER_UID:+, ${USER_UID}:${USER_GID:-?}}. Nothing was changed in it."
+        # The account is gone, so its IDs are free for the next account.
+        lock_workspace "$USER_WORKSPACE"
+        echo "    Its files now belong to root, and only root can read them."
         echo "    To make ${USER_NAME} again with these files:"
         echo "      setup-ai-user.sh --adopt-workspace ${USER_NAME}"
         echo "    To delete it:  rm -rf ${USER_WORKSPACE}"
