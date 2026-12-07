@@ -15,7 +15,7 @@ The setup is split into three scripts. Run them in this order:
 
 The system tools must come first: the user tools need `unzip` and a C toolchain. The two user scripts do not depend on each other. The ubuntu one goes second because it installs the `setup-ai-user` and `become` shell functions, which make the agent step easier.
 
-`scripts/sync-ai-user.sh` installs an agent user's dotfiles. `setup-ai-user.sh` calls it. Run it on its own to pick up repo changes later — see [Updating an agent user's dotfiles](#updating-an-agent-users-dotfiles).
+`scripts/sync-ai-user.sh` installs an agent user's dotfiles. `setup-ai-user.sh` calls it. Run it on its own to pick up repo changes later — see [Updating an agent user's dotfiles](#updating-an-agent-users-dotfiles). The three agent scripts source `scripts/lib/agent-paths.sh`, which holds the paths they share.
 
 ## Usage
 
@@ -229,7 +229,7 @@ The script does not take the workspace root over while anything other than agent
 
 `/agents` does not have to be a mount. Without one, the script makes plain directories on the root disk. To keep the agents' homes and work on their own volume, mount it at `/agents` before the first agent setup, with `nosuid,nodev`: nothing the agents run needs a setuid binary from a home. A volume mounted after the fact hides the files already there: copy them onto the volume, mount it, then run `setup-ai-user.sh` again for each agent to restore the ownership and modes.
 
-To use a different root, give `AGENTS_ROOT` to the script: `sudo AGENTS_ROOT=/data ./scripts/setup-ai-user.sh claude`. The homes go in `<root>/home` and the workspaces in `<root>/workspace`. Every run writes `WORKSPACE_ROOT` to `/etc/environment`, so give the same value every time. An agent that exists keeps the home it has. The script warns when that home is not under `<root>/home`, and shows the `usermod` command that moves it.
+To use a different root, give `AGENTS_ROOT` to the script: `sudo AGENTS_ROOT=/data ./scripts/setup-ai-user.sh claude`. The homes go in `<root>/home` and the workspaces in `<root>/workspace`. The first run writes `WORKSPACE_ROOT` to `/etc/environment`, and later runs of every agent script read the root back from it, so the override is needed once. An agent that exists keeps the home it has. The script warns when that home is not under `<root>/home`, and shows the `usermod` command that moves it.
 
 #### Moving agents to a new VM
 

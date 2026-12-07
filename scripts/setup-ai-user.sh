@@ -47,26 +47,23 @@ fi
 
 # Everything that belongs to the agents sits under AGENTS_ROOT, so that one
 # volume mounted there holds the homes and the workspaces, and the ubuntu
-# home stays on the boot disk.
+# home stays on the boot disk. The first run takes the default, /agents, or
+# an override, and writes WORKSPACE_ROOT to /etc/environment. Later runs
+# read the root back from there. See lib/agent-paths.sh.
 #   sudo AGENTS_ROOT=/data ./setup-ai-user.sh claude
-AGENTS_ROOT="${AGENTS_ROOT:-/agents}"
-if [[ "$AGENTS_ROOT" != /?* ]]; then
-    echo "ERROR: AGENTS_ROOT must be an absolute path below /" >&2
-    exit 2
-fi
-AGENTS_ROOT="${AGENTS_ROOT%/}"
-WORKSPACE_ROOT="${AGENTS_ROOT}/workspace"
-HOME_ROOT="${AGENTS_ROOT}/home"
-USER_WORKSPACE="${WORKSPACE_ROOT}/${USER_NAME}"
+# shellcheck source=lib/agent-paths.sh
+source "${SCRIPT_DIR}/lib/agent-paths.sh"
+resolve_agents_root
+set_agent_paths "$USER_NAME"
 
 # The first two octets of the agent networks: each agent gets one /24 under
 # this /16. Change it if it clashes with your VPC. The value of the first
 # run is kept in /etc/default/agent-netns and wins over the default after
 # that, so every run agrees with the namespaces that exist.
 #   sudo AGENT_NET_PREFIX=10.201 ./setup-ai-user.sh claude
-if [[ -z "${AGENT_NET_PREFIX:-}" && -f /etc/default/agent-netns ]]; then
+if [[ -z "${AGENT_NET_PREFIX:-}" && -f "$NETNS_DEFAULTS" ]]; then
     # shellcheck source=/dev/null
-    source /etc/default/agent-netns
+    source "$NETNS_DEFAULTS"
     AGENT_NET_PREFIX="${NET_PREFIX:-}"
 fi
 AGENT_NET_PREFIX="${AGENT_NET_PREFIX:-10.200}"
@@ -308,7 +305,6 @@ fi
 #   pulled images sit on the workspace volume rather than in the home.
 # ---------------------------------------------------------------------------
 echo "==> Setting umask 007 and WORKSPACE for every shell of ${USER_NAME}"
-SUDOERS_FILE="/etc/sudoers.d/90-agent-user-${USER_NAME}"
 SUDOERS_TMP="$(mktemp)"
 printf 'Defaults>%s umask_override, umask=0007\n' "$USER_NAME" > "$SUDOERS_TMP"
 chmod 440 "$SUDOERS_TMP"
@@ -366,11 +362,10 @@ bash "${SCRIPT_DIR}/sync-ai-user.sh" "$USER_NAME"
 # the files filled in from templates in place, and the changed repo dotfiles
 # in a backup folder, as the sync does with a local change. The export goes
 # once it is imported.
-DOTFILES_EXPORT="${AGENTS_ROOT}/state/${USER_NAME}/dotfiles"
 if [[ -d "$DOTFILES_EXPORT" ]]; then
     bash "${SCRIPT_DIR}/sync-ai-user.sh" --import "$DOTFILES_EXPORT" "$USER_NAME"
     rm -rf "$DOTFILES_EXPORT"
-    rmdir --ignore-fail-on-non-empty "${AGENTS_ROOT}/state/${USER_NAME}" "${AGENTS_ROOT}/state" 2>/dev/null || true
+    rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
 fi
 
 # ---------------------------------------------------------------------------
@@ -447,8 +442,6 @@ sysctl --system -q
 # no metadata endpoint, and masquerade for the rest.
 echo "==> Blocking cloud metadata endpoint for ${USER_NAME}"
 UID_NUM="$(id -u "$USER_NAME")"
-NFT_DIR="/etc/nftables.d"
-NFT_BASE="${NFT_DIR}/80-agentfilter.nft"
 mkdir -p "$NFT_DIR"
 
 cat > "$NFT_BASE" <<EOF
@@ -480,19 +473,19 @@ flush chain inet agentfilter agent_srcnat
 add rule inet agentfilter agent_srcnat ip saddr ${AGENT_NET_PREFIX}.0.0/16 ip daddr != ${AGENT_NET_PREFIX}.0.0/16 masquerade
 EOF
 
-cat > "${NFT_DIR}/90-agent-user-${USER_NAME}.nft" <<EOF
+cat > "$NFT_FILE" <<EOF
 add element inet agentfilter agent_uids { ${UID_NUM} }
 EOF
 
 # Load only the drop-in files. nftables.conf starts with `flush ruleset`, so
 # loading it would remove every other table, such as those of ufw or Docker.
 nft -f "$NFT_BASE"
-for f in "${NFT_DIR}"/90-agent-user-*.nft; do
+for f in "${NFT_USER_PREFIX}"*.nft; do
     nft -f "$f"
 done
 
 if ! grep -q 'nftables.d' /etc/nftables.conf 2>/dev/null; then
-    printf '\ninclude "/etc/nftables.d/*.nft"\n' >> /etc/nftables.conf
+    printf '\ninclude "%s/*.nft"\n' "$NFT_DIR" >> /etc/nftables.conf
 fi
 systemctl enable nftables 2>/dev/null || true
 
@@ -544,17 +537,7 @@ fi
 # parent of the instances to exist with mode 000, so systemd-tmpfiles makes
 # it at boot and never cleans it.
 echo "==> Giving ${USER_NAME} a private /tmp and /var/tmp"
-AGENTS="$(for f in "${NFT_DIR}"/90-agent-user-*.nft; do
-    basename "$f" .nft | sed 's/^90-agent-user-//'
-done | paste -sd,)"
-mkdir -p /etc/security/namespace.d
-cat > /etc/security/namespace.d/agent-users.conf <<EOF
-# Written by setup-ai-user.sh. Each listed agent gets its own instance of
-# the directory, at <instance_prefix><username>.
-# polydir    instance_prefix    method    users (~ means only these)
-/tmp         /tmp/.inst/        user      ~${AGENTS}
-/var/tmp     /var/tmp/.inst/    user      ~${AGENTS}
-EOF
+write_namespace_conf
 
 cat > /etc/tmpfiles.d/agent-tmp.conf <<'EOF'
 # Parents of the private /tmp instances of the agent users (pam_namespace).
@@ -591,7 +574,7 @@ fi
 # the address with SO_FREEBIND, so the order at boot does not matter.
 echo "==> Making a network namespace for ${USER_NAME}"
 install -m 755 "${SCRIPT_DIR}/agent-netns.sh" /usr/local/sbin/agent-netns
-echo "NET_PREFIX=${AGENT_NET_PREFIX}" > /etc/default/agent-netns
+echo "NET_PREFIX=${AGENT_NET_PREFIX}" > "$NETNS_DEFAULTS"
 
 cat > /etc/systemd/system/agent-netns@.service <<'EOF'
 [Unit]
@@ -697,7 +680,7 @@ echo "/proc options (hidepid=invisible expected):"
 findmnt -no OPTIONS /proc 2>/dev/null || echo "  (not available)"
 echo
 echo "Private /tmp (every agent should be listed, and the module present):"
-grep -h '^/tmp' /etc/security/namespace.d/agent-users.conf 2>/dev/null || echo "  (not configured)"
+grep -h '^/tmp' "$NAMESPACE_CONF" 2>/dev/null || echo "  (not configured)"
 if grep -q pam_namespace /etc/pam.d/common-session 2>/dev/null; then
     echo "  pam_namespace is in common-session"
 else
@@ -719,9 +702,10 @@ echo "Network of ${USER_NAME}:"
 ip -n "agent-${USER_NAME}" -brief addr 2>/dev/null || echo "  (no namespace)"
 echo
 echo "Agents with a metadata block (one file each — every agent should be listed):"
-for f in "${NFT_DIR}"/90-agent-user-*.nft; do
-    [[ -e "$f" ]] || { echo "  (none)"; break; }
-    echo "  $(basename "$f" .nft | sed 's/^90-agent-user-//'): $(grep -oE '[0-9]+' "$f" | tail -n 1)"
-done
+[[ -n "$(list_agents)" ]] || echo "  (none)"
+while IFS= read -r agent; do
+    [[ -n "$agent" ]] || continue
+    echo "  ${agent}: $(grep -oE '[0-9]+' "${NFT_USER_PREFIX}${agent}.nft" | tail -n 1)"
+done < <(list_agents)
 echo
 echo "Done."

@@ -118,7 +118,11 @@ if [[ -z "$USER_HOME" || ! -d "$USER_HOME" ]]; then
 fi
 
 # The versions installed last. Root's, so the agent user cannot change them.
-STATE_DIR="/var/lib/slopbot/dotfiles/${USER_NAME}"
+# The path comes from lib/agent-paths.sh, as in the other agent scripts.
+# shellcheck source=lib/agent-paths.sh
+source "${SCRIPT_DIR}/lib/agent-paths.sh"
+resolve_agents_root
+set_agent_paths "$USER_NAME"
 BACKUP_ROOT="${USER_HOME}/.dotfile-backups"
 BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y-%m-%dT%H-%M-%S)"
 BACKED_UP=()

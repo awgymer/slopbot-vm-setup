@@ -64,23 +64,12 @@ if [[ $EUID -ne 0 ]]; then
     exit 2
 fi
 
-# The workspace root is the one the VM uses, from /etc/environment. The
-# AGENTS_ROOT override works as in setup-ai-user.sh.
-if [[ -n "${AGENTS_ROOT:-}" ]]; then
-    WORKSPACE_ROOT="${AGENTS_ROOT%/}/workspace"
-else
-    WORKSPACE_ROOT="$(sed -n 's/^WORKSPACE_ROOT=//p' /etc/environment 2>/dev/null | tail -1)"
-    WORKSPACE_ROOT="${WORKSPACE_ROOT:-/agents/workspace}"
-fi
-USER_WORKSPACE="${WORKSPACE_ROOT}/${USER_NAME}"
-STATE_ROOT="$(dirname "$WORKSPACE_ROOT")/state"
-USER_STATE="${STATE_ROOT}/${USER_NAME}"
-DOTFILES_EXPORT="${USER_STATE}/dotfiles"
-
-NFT_FILE="/etc/nftables.d/90-agent-user-${USER_NAME}.nft"
-SUDOERS_FILE="/etc/sudoers.d/90-agent-user-${USER_NAME}"
-NETNS_CONF="/etc/slopbot/netns/${USER_NAME}"
-STATE_DIR="/var/lib/slopbot/dotfiles/${USER_NAME}"
+# The paths are the ones setup-ai-user.sh used, from lib/agent-paths.sh. The
+# root comes from /etc/environment, or from AGENTS_ROOT as an override.
+# shellcheck source=lib/agent-paths.sh
+source "${SCRIPT_DIR}/lib/agent-paths.sh"
+resolve_agents_root
+set_agent_paths "$USER_NAME"
 
 # Only an account that setup-ai-user.sh made is removed. The nftables file
 # is the record of which agents exist, and the sudoers file is the other
@@ -173,27 +162,13 @@ done
 # ---------------------------------------------------------------------------
 # Private /tmp: the instances, and the user list
 #
-# The list is rebuilt from the nftables files that remain, as setup-ai-user.sh
-# builds it. With no agent left the file goes, since a list that names no one
-# has no meaning. The pam_namespace module stays in common-session and does
-# nothing without a list.
+# The list is rebuilt from the nftables files that remain, the same way
+# setup-ai-user.sh builds it. The nftables file of this agent is gone by
+# now, so the list no longer names it.
 # ---------------------------------------------------------------------------
 echo "==> Removing the private /tmp and /var/tmp"
 rm -rf "/tmp/.inst/${USER_NAME}" "/var/tmp/.inst/${USER_NAME}"
-AGENTS="$(for f in /etc/nftables.d/90-agent-user-*.nft; do
-    [[ -e "$f" ]] && basename "$f" .nft | sed 's/^90-agent-user-//'
-done | paste -sd,)"
-if [[ -n "$AGENTS" ]]; then
-    cat > /etc/security/namespace.d/agent-users.conf <<CONF
-# Written by setup-ai-user.sh. Each listed agent gets its own instance of
-# the directory, at <instance_prefix><username>.
-# polydir    instance_prefix    method    users (~ means only these)
-/tmp         /tmp/.inst/        user      ~${AGENTS}
-/var/tmp     /var/tmp/.inst/    user      ~${AGENTS}
-CONF
-else
-    rm -f /etc/security/namespace.d/agent-users.conf
-fi
+write_namespace_conf
 
 # ---------------------------------------------------------------------------
 # Dotfile sync state
