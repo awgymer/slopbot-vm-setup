@@ -298,13 +298,15 @@ export_dotfiles() {
 
 # ---------------------------------------------------------------------------
 # Import: take what --export wrote. The files from templates go into the
-# home as they are, over the copies made from the templates. The changed
-# repo dotfiles go to a dated backup folder, as a sync puts a local change,
+# home as they are, over the copies made from the templates. One that was
+# filled in again after the export is kept, and the import goes to the
+# backup folder instead. The changed repo dotfiles go to a dated backup
+# folder, as a sync puts a local change,
 # and the diff commands are listed. The home must already have its dotfiles,
 # so run this after a sync. The export is left where it is.
 # ---------------------------------------------------------------------------
 import_dotfiles() {
-    local dir="$1" f rel bdir="${BACKUP_DIR}-imported" count=0
+    local dir="$1" f rel dest tmpl bdir="${BACKUP_DIR}-imported" count=0
 
     if [[ ! -d "$dir" ]]; then
         echo "ERROR: no export at ${dir}" >&2
@@ -315,14 +317,33 @@ import_dotfiles() {
         echo "==> Installing the files of ${USER_NAME} from ${dir}/install"
         while IFS= read -r f; do
             rel="${f#"${dir}/install/"}"
+            dest="${USER_HOME}/${rel}"
+            tmpl="${SRC_DIR}/${rel}.example"
             count=$((count + 1))
-            if (( DRY_RUN )); then
+            if as_user test -e "$dest" && as_user cmp -s - "$dest" < "$f"; then
+                echo "    ~/${rel} (no change)"
+            elif as_user test -e "$dest" \
+                  && ! { [[ -f "$tmpl" ]] && as_user cmp -s - "$dest" < "$tmpl"; }; then
+                # The file in the home is not the template and not the
+                # import: somebody filled it in after the export. It holds
+                # credentials, so it stays, and the import goes next to the
+                # other imported changes.
+                if (( DRY_RUN )); then
+                    echo "    ~/${rel} (filled in already — would keep it, and put" \
+                         "the import in the backup folder)"
+                    continue
+                fi
+                as_user mkdir -p "$(dirname "${bdir}/${rel}")"
+                write_as_user "${bdir}/${rel}" 600 < "$f"
+                echo "    ~/${rel} (filled in already — kept. The import is in" \
+                     "${bdir}/${rel})"
+            elif (( DRY_RUN )); then
                 echo "    ~/${rel} (would install)"
-                continue
+            else
+                as_user mkdir -p "$(dirname "$dest")"
+                write_as_user "$dest" 600 < "$f"
+                echo "    ~/${rel} (installed)"
             fi
-            as_user mkdir -p "$(dirname "${USER_HOME}/${rel}")"
-            write_as_user "${USER_HOME}/${rel}" 600 < "$f"
-            echo "    ~/${rel} (installed)"
         done < <(find "${dir}/install" -type f | sort)
     fi
 

@@ -10,7 +10,7 @@
 #   set_agent_paths <username>   sets the paths of one agent
 #
 # setup-ai-user.sh and remove-ai-user.sh also call check_recorded_root, since
-# they act on the workspaces.
+# they act on the workspaces, and use lock_dir and lock_orphans.
 #
 # agent-netns.sh is installed to /usr/local/sbin and runs at boot with no
 # repo present, so it keeps its own copy of NETNS_CONF_DIR.
@@ -79,20 +79,52 @@ check_recorded_root() {
 }
 
 # ---------------------------------------------------------------------------
-# Lock a workspace that has no account: everything in it goes to root, and
-# the top directory to mode 700. A new account gets the lowest free UID, so
-# files that keep the IDs of an account that is gone would belong to the
-# next agent made. setup-ai-user.sh --adopt-workspace gives the files to the
-# new account of the name.
-#   lock_workspace <dir>
+# Lock a workspace or a home that has no account: everything in it goes to
+# root, and the top directory to mode 700. A new account gets the lowest
+# free UID, so files that keep the IDs of an account that is gone would
+# belong to the next agent made. setup-ai-user.sh --adopt-workspace gives
+# the files of a workspace to the new account of the name. A home is not
+# adopted: it stays root's until a person deletes it.
+#   lock_dir <dir>
 # ---------------------------------------------------------------------------
-lock_workspace() {
-    # The top directory first, so that the workspace is closed while the
-    # pass over its files runs. g-s is explicit: chmod keeps the setgid bit
-    # of a directory otherwise.
+lock_dir() {
+    # The top directory first, so that the directory is closed while the
+    # pass over its files runs, and stays closed if the pass is interrupted.
+    # g-s is explicit: chmod keeps the setgid bit of a directory otherwise.
     chown root:root "$1"
     chmod u=rwx,go=,g-s "$1"
     chown -R root:root "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Lock each directory in a root of workspaces or homes that a new account
+# could get by its numeric IDs. A directory is left alone when root owns it,
+# or when the account of its name owns it. Of the others, one is locked when
+# its owner or its group is no one on this VM, or when its owner is an agent
+# of another name. A directory of the admin user is not a risk and is left.
+#   lock_orphans <root> [<name to skip>]
+# ---------------------------------------------------------------------------
+lock_orphans() {
+    local entry name uid gid owner
+    [[ -d "$1" ]] || return 0
+    while IFS= read -r entry; do
+        name="${entry##*/}"
+        [[ "$name" == "lost+found" || "$name" == "${2:-}" ]] && continue
+        read -r uid gid < <(stat -c '%u %g' "$entry")
+        [[ "$uid" == 0 ]] && continue
+        # id takes a number as a UID, so only a real user name is looked up.
+        if [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] && id "$name" &>/dev/null \
+              && [[ "$uid" == "$(id -u "$name")" ]]; then
+            continue
+        fi
+        owner="$(getent passwd "$uid" | cut -d: -f1 || true)"
+        if [[ -z "$owner" ]] || ! getent group "$gid" >/dev/null \
+              || [[ -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
+            echo "    Locking ${entry}: its owner ${uid}:${gid}" \
+                 "(${owner:-no user} on this VM) is not a user ${name}"
+            lock_dir "$entry"
+        fi
+    done < <(find "$1" -mindepth 1 -maxdepth 1 -type d)
 }
 
 # ---------------------------------------------------------------------------

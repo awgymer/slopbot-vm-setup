@@ -60,6 +60,11 @@ set_agent_paths "$USER_NAME"
 # The script gives the root to root:root, mode 755. A directory that exists
 # and is somebody else's, or is open to group or others, such as /tmp or a
 # home, is a wrong value and not one to change.
+if [[ -L "$AGENTS_ROOT" ]]; then
+    echo "ERROR: ${AGENTS_ROOT} is a symbolic link. Give the directory that it" >&2
+    echo "       points to: AGENTS_ROOT=$(realpath -m -- "$AGENTS_ROOT")" >&2
+    exit 2
+fi
 if [[ -e "$AGENTS_ROOT" ]]; then
     read -r ROOT_OWNER ROOT_PERMS < <(stat -c '%u %A' "$AGENTS_ROOT")
     if [[ "$ROOT_OWNER" != 0 || "$ROOT_PERMS" != d????-??-? ]]; then
@@ -106,31 +111,26 @@ chown root:root "$AGENTS_ROOT" "$HOME_ROOT"
 chmod 755 "$AGENTS_ROOT"
 chmod 751 "$HOME_ROOT"
 
-# A workspace from another VM belongs to the numeric IDs that its account
-# had there. A new account gets the lowest free UID, so the next agent made
-# here could get those IDs, and the workspace with them. Lock each workspace
-# that has no account and whose owner or group is no one on this VM, before
-# any account is made. remove-ai-user.sh locks the workspace that it keeps
-# in the same way. The workspace of this agent is left for the adoption.
-if [[ -d "$WORKSPACE_ROOT" ]]; then
-    while IFS= read -r entry; do
-        name="$(basename "$entry")"
-        [[ "$name" == "lost+found" || "$name" == "$USER_NAME" ]] && continue
-        id "$name" &>/dev/null && continue
-        read -r ENTRY_UID ENTRY_GID < <(stat -c '%u %g' "$entry")
-        if ! getent passwd "$ENTRY_UID" >/dev/null || ! getent group "$ENTRY_GID" >/dev/null; then
-            echo "    Locking ${entry}: there is no user ${name}, and its owner" \
-                 "${ENTRY_UID}:${ENTRY_GID} is no one on this VM"
-            lock_workspace "$entry"
-        fi
-    done < <(find "$WORKSPACE_ROOT" -mindepth 1 -maxdepth 1 -type d)
+# A workspace or a home from another VM belongs to the numeric IDs that its
+# account had there. A new account gets the lowest free UID, so the next
+# agent made here could get those IDs, and the directory with them. A home
+# holds the credentials of its account. Lock each such directory before any
+# account is made: see lock_orphans. remove-ai-user.sh locks the workspace
+# that it keeps in the same way. The workspace of this agent is left alone
+# only when the adoption follows, since that changes every file once more.
+if (( ADOPT_WORKSPACE )); then
+    lock_orphans "$WORKSPACE_ROOT" "$USER_NAME"
+else
+    lock_orphans "$WORKSPACE_ROOT"
 fi
+lock_orphans "$HOME_ROOT"
 
 if ! id "$USER_NAME" &>/dev/null; then
     if [[ -e "${HOME_ROOT}/${USER_NAME}" ]]; then
         echo "ERROR: ${HOME_ROOT}/${USER_NAME} exists, but there is no user ${USER_NAME}." >&2
         echo "       A home from another VM, or from a removed account, is not reused." >&2
-        echo "       Remove it, then run this script again:" >&2
+        echo "       It is locked, so only root can read it. Copy what you need out" >&2
+        echo "       of it, remove it, then run this script again:" >&2
         echo "         rm -rf ${HOME_ROOT}/${USER_NAME}" >&2
         exit 1
     fi
@@ -153,6 +153,20 @@ fi
 if [[ "$USER_HOME" != "${HOME_ROOT}/"* ]]; then
     echo "WARNING: the home of ${USER_NAME} is ${USER_HOME}, not under ${HOME_ROOT}." >&2
     echo "         To move it:  usermod -d ${HOME_ROOT}/${USER_NAME} -m ${USER_NAME}" >&2
+fi
+
+# ---------------------------------------------------------------------------
+# Record the workspace root
+#
+# This comes directly after the account, so that a run that stops further
+# down has the root on record. A later run without AGENTS_ROOT then reads
+# the same root back, and does not use the default.
+# ---------------------------------------------------------------------------
+echo "==> Setting global WORKSPACE_ROOT env var"
+if grep -q '^WORKSPACE_ROOT=' /etc/environment 2>/dev/null; then
+    sed -i "s|^WORKSPACE_ROOT=.*|WORKSPACE_ROOT=${WORKSPACE_ROOT}|" /etc/environment
+else
+    echo "WORKSPACE_ROOT=${WORKSPACE_ROOT}" >> /etc/environment
 fi
 
 # ---------------------------------------------------------------------------
@@ -196,6 +210,8 @@ while IFS= read -r entry; do
     name="$(basename "$entry")"
     # An ext4 volume mounted at the root has a lost+found of its own.
     [[ "$name" == "lost+found" ]] && continue
+    # A locked workspace, kept for an agent that has no account now.
+    [[ -d "$entry" && ! -L "$entry" && "$(stat -c '%u %a' "$entry")" == "0 700" ]] && continue
     if [[ ! -d "$entry" ]] || ! id "$name" &>/dev/null; then
         STRAY="${STRAY}    ${entry}"$'\n'
     fi
@@ -261,12 +277,15 @@ if [[ -d "$USER_WORKSPACE" ]]; then
             exit 1
         fi
         echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"
-        # Every file goes to the new account, whoever had it before. chown -R
-        # does not follow symlinks: a link that points outside the workspace
-        # changes itself, not what it points to. The pass is over metadata
-        # only, so the time it takes depends on the number of files, not
-        # their size.
-        chown -R "${USER_UID}:${USER_GID}" "$USER_WORKSPACE"
+        # Every file goes to the new account, whoever had it before. find
+        # does not follow symlinks, and chown -h changes a link itself, not
+        # what it points to. The pass is over metadata only, so the time it
+        # takes depends on the number of files, not their size.
+        #
+        # The top directory is not part of the pass. It gets its owner
+        # below, after the pass. A pass that is interrupted leaves the top
+        # directory as it was, so the next run adopts again.
+        find "$USER_WORKSPACE" -mindepth 1 -exec chown -h "${USER_UID}:${USER_GID}" {} +
     fi
 fi
 
@@ -315,16 +334,6 @@ chmod 700 "${USER_HOME}/.ssh"
 # ---------------------------------------------------------------------------
 echo "==> Setting default shell (bash)"
 usermod -s /bin/bash "$USER_NAME"
-
-# ---------------------------------------------------------------------------
-# Environment + interactive niceties
-# ---------------------------------------------------------------------------
-echo "==> Setting global WORKSPACE_ROOT env var"
-if grep -q '^WORKSPACE_ROOT=' /etc/environment 2>/dev/null; then
-    sed -i "s|^WORKSPACE_ROOT=.*|WORKSPACE_ROOT=${WORKSPACE_ROOT}|" /etc/environment
-else
-    echo "WORKSPACE_ROOT=${WORKSPACE_ROOT}" >> /etc/environment
-fi
 
 # ---------------------------------------------------------------------------
 # umask and WORKSPACE for every shell, not only an interactive one
@@ -392,37 +401,6 @@ if [ -d "${WORKSPACE_ROOT:-/agents/workspace}/$(id -un)" ]; then
     mkdir -p "$APPTAINER_CACHEDIR" "$NXF_APPTAINER_CACHEDIR" 2>/dev/null
 fi
 EOF
-
-# Dotfiles are copies, not symlinks, because this repo is in the ubuntu home,
-# which is mode 700. The sync script backs up any local changes.
-bash "${SCRIPT_DIR}/sync-ai-user.sh" "$USER_NAME"
-
-# remove-ai-user.sh --keep-dotfiles leaves the local dotfile changes of an
-# earlier account of this name here, on this VM or another. The import puts
-# the files filled in from templates in place, and the changed repo dotfiles
-# in a backup folder, as the sync does with a local change. The export goes
-# once it is imported.
-if [[ -d "$DOTFILES_EXPORT" ]]; then
-    bash "${SCRIPT_DIR}/sync-ai-user.sh" --import "$DOTFILES_EXPORT" "$USER_NAME"
-    rm -rf "$DOTFILES_EXPORT"
-    rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
-fi
-
-# ---------------------------------------------------------------------------
-# User-scoped tools (SDKMAN!, Java, uv, Nextflow, gh, nvm, Node, Rust)
-# ---------------------------------------------------------------------------
-echo "==> Installing user-scoped tools for ${USER_NAME}"
-sudo -u "$USER_NAME" bash -c "cd '${USER_HOME}' && bash -s" < "${SCRIPT_DIR}/install-user-tools.sh"
-
-# ---------------------------------------------------------------------------
-# Claude Code (native installer — no npm required, auto-updates)
-# ---------------------------------------------------------------------------
-echo "==> Installing Claude Code for ${USER_NAME}"
-if [[ ! -f "${USER_HOME}/.local/bin/claude" ]]; then
-    sudo -u "$USER_NAME" bash -c "cd '${USER_HOME}' && curl -fsSL https://claude.ai/install.sh | bash"
-else
-    echo "    Already installed"
-fi
 
 # ===========================================================================
 # HARDENING
@@ -653,6 +631,44 @@ if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q '^Status: acti
     echo "WARNING: ufw is active. Its default forward policy is DROP, which" >&2
     echo "         stops the agent namespaces. Set DEFAULT_FORWARD_POLICY=\"ACCEPT\"" >&2
     echo "         in /etc/default/ufw, or add route rules for ${AGENT_NET_PREFIX}.0.0/16." >&2
+fi
+
+# ===========================================================================
+# DOTFILES AND TOOLS
+#
+# These come after the hardening. They use the network and can fail, and a
+# run that stops here must not leave an account without the hardening.
+# ===========================================================================
+
+# Dotfiles are copies, not symlinks, because this repo is in the ubuntu home,
+# which is mode 700. The sync script backs up any local changes.
+bash "${SCRIPT_DIR}/sync-ai-user.sh" "$USER_NAME"
+
+# remove-ai-user.sh --keep-dotfiles leaves the local dotfile changes of an
+# earlier account of this name here, on this VM or another. The import puts
+# the files filled in from templates in place, and the changed repo dotfiles
+# in a backup folder, as the sync does with a local change. The export goes
+# once it is imported.
+if [[ -d "$DOTFILES_EXPORT" ]]; then
+    bash "${SCRIPT_DIR}/sync-ai-user.sh" --import "$DOTFILES_EXPORT" "$USER_NAME"
+    rm -rf "$DOTFILES_EXPORT"
+    rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# User-scoped tools (SDKMAN!, Java, uv, Nextflow, gh, nvm, Node, Rust)
+# ---------------------------------------------------------------------------
+echo "==> Installing user-scoped tools for ${USER_NAME}"
+sudo -u "$USER_NAME" bash -c "cd '${USER_HOME}' && bash -s" < "${SCRIPT_DIR}/install-user-tools.sh"
+
+# ---------------------------------------------------------------------------
+# Claude Code (native installer — no npm required, auto-updates)
+# ---------------------------------------------------------------------------
+echo "==> Installing Claude Code for ${USER_NAME}"
+if [[ ! -f "${USER_HOME}/.local/bin/claude" ]]; then
+    sudo -u "$USER_NAME" bash -c "cd '${USER_HOME}' && curl -fsSL https://claude.ai/install.sh | bash"
+else
+    echo "    Already installed"
 fi
 
 # ===========================================================================

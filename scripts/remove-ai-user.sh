@@ -74,6 +74,37 @@ resolve_agents_root
 check_recorded_root
 set_agent_paths "$USER_NAME"
 
+# ---------------------------------------------------------------------------
+# The state and the workspace, which is the last step
+#
+# A function, since a run for an account that is already gone ends here too.
+# That completes an earlier run that stopped after it removed the account
+# and before it locked the workspace.
+# ---------------------------------------------------------------------------
+finish_state_and_workspace() {
+    if (( PURGE )); then
+        rm -rf "$USER_STATE"
+    elif [[ -d "$DOTFILES_EXPORT" ]]; then
+        echo "==> Keeping the dotfile changes in ${DOTFILES_EXPORT}"
+        echo "    setup-ai-user.sh imports them when it makes ${USER_NAME} again."
+    fi
+    rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
+
+    [[ -d "$USER_WORKSPACE" ]] || return 0
+    if (( PURGE )); then
+        echo "==> Deleting the workspace ${USER_WORKSPACE}"
+        rm -rf "$USER_WORKSPACE"
+    else
+        echo "==> Keeping the workspace ${USER_WORKSPACE}"
+        # The account is gone, so its IDs are free for the next account.
+        lock_dir "$USER_WORKSPACE"
+        echo "    Its files now belong to root, and only root can read them."
+        echo "    To make ${USER_NAME} again with these files:"
+        echo "      setup-ai-user.sh --adopt-workspace ${USER_NAME}"
+        echo "    To delete it:  rm -rf ${USER_WORKSPACE}"
+    fi
+}
+
 # Only an account that setup-ai-user.sh made is removed. The nftables file
 # is the record of which agents exist, and the sudoers file is the other
 # mark it leaves. An account with neither is somebody else's.
@@ -93,7 +124,7 @@ if id "$USER_NAME" &>/dev/null; then
     USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 elif [[ ! -e "$NFT_FILE" && ! -e "$SUDOERS_FILE" && ! -e "$NETNS_CONF" && ! -d "$STATE_DIR" ]]; then
     echo "There is no user ${USER_NAME}, and nothing of one is left."
-    [[ -d "$USER_WORKSPACE" ]] && echo "The workspace ${USER_WORKSPACE} is still there."
+    finish_state_and_workspace
     exit 0
 else
     echo "There is no user ${USER_NAME}. Removing what is left of one."
@@ -122,8 +153,11 @@ fi
 #
 # An export from an earlier removal goes, whether or not a new one is made,
 # so that what setup-ai-user.sh imports is from this account and no other.
+# With no account, an export that is there is from the last one, and stays.
 # ---------------------------------------------------------------------------
-rm -rf "$DOTFILES_EXPORT"
+if (( USER_EXISTS )); then
+    rm -rf "$DOTFILES_EXPORT"
+fi
 if (( KEEP_DOTFILES )); then
     if (( USER_EXISTS )); then
         install -d -m 700 -o root -g root "$STATE_ROOT" "$USER_STATE"
@@ -195,31 +229,7 @@ if (( USER_EXISTS )); then
     fi
 fi
 
-# ---------------------------------------------------------------------------
-# Workspace
-# ---------------------------------------------------------------------------
-if (( PURGE )); then
-    rm -rf "$USER_STATE"
-elif [[ -d "$DOTFILES_EXPORT" ]]; then
-    echo "==> Keeping the dotfile changes in ${DOTFILES_EXPORT}"
-    echo "    setup-ai-user.sh imports them when it makes ${USER_NAME} again."
-fi
-rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
-
-if [[ -d "$USER_WORKSPACE" ]]; then
-    if (( PURGE )); then
-        echo "==> Deleting the workspace ${USER_WORKSPACE}"
-        rm -rf "$USER_WORKSPACE"
-    else
-        echo "==> Keeping the workspace ${USER_WORKSPACE}"
-        # The account is gone, so its IDs are free for the next account.
-        lock_workspace "$USER_WORKSPACE"
-        echo "    Its files now belong to root, and only root can read them."
-        echo "    To make ${USER_NAME} again with these files:"
-        echo "      setup-ai-user.sh --adopt-workspace ${USER_NAME}"
-        echo "    To delete it:  rm -rf ${USER_WORKSPACE}"
-    fi
-fi
+finish_state_and_workspace
 
 echo
 echo "==> Done. A login of ubuntu that is open still lists the group"
