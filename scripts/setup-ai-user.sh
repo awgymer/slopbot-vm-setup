@@ -151,11 +151,11 @@ chmod 751 "$HOME_ROOT"
 # that it keeps in the same way. The workspace of this agent is left alone
 # only when the adoption follows, since that changes every file once more.
 if (( ADOPT_WORKSPACE )); then
-    lock_orphans "$WORKSPACE_ROOT" "$USER_NAME"
+    lock_orphans "$WORKSPACE_ROOT" workspace "$USER_NAME"
 else
-    lock_orphans "$WORKSPACE_ROOT"
+    lock_orphans "$WORKSPACE_ROOT" workspace
 fi
-lock_orphans "$HOME_ROOT"
+lock_orphans "$HOME_ROOT" home
 
 if ! id "$USER_NAME" &>/dev/null; then
     if [[ -e "${HOME_ROOT}/${USER_NAME}" ]]; then

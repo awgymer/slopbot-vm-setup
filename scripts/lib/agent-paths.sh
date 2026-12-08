@@ -115,19 +115,24 @@ lock_dir() {
 # its owner or its group is no one on this VM. A directory of the admin user
 # is not a risk and is left.
 #
-# A directory that an agent of another name owns gets a warning and no lock.
-# No new account can get it, since its IDs are in use. The lock would also
-# take the owners of all its files, which cannot be put back, and the
-# directory can be one that a person made for that agent. The agent can
-# read it, so the warning shows how to lock it by hand.
-#   lock_orphans <root> [<name to skip>]
+# A directory that an agent of another name owns depends on the kind of root:
+#
+#   workspace   A warning and no lock. No new account can get it, since its
+#               IDs are in use. The lock would also take the owners of all
+#               its files, which cannot be put back, and the directory can
+#               be one that a person made for that agent. The agent can read
+#               it, so the warning shows how to lock it by hand.
+#   home        A lock. A home holds the credentials of its account, and the
+#               agent that owns it can read them. The home that the passwd
+#               database gives for that agent is its own, and is left.
+#   lock_orphans <root> workspace|home [<name to skip>]
 # ---------------------------------------------------------------------------
 lock_orphans() {
     local entry name uid gid owner
     [[ -d "$1" ]] || return 0
     while IFS= read -r entry; do
         name="${entry##*/}"
-        [[ "$name" == "lost+found" || "$name" == "${2:-}" ]] && continue
+        [[ "$name" == "lost+found" || "$name" == "${3:-}" ]] && continue
         read -r uid gid < <(stat -c '%u %g' "$entry")
         [[ "$uid" == 0 ]] && continue
         # id takes a number as a UID, so only a real user name is looked up.
@@ -140,7 +145,14 @@ lock_orphans() {
             echo "    Locking ${entry}: its owner ${uid}:${gid}" \
                  "(${owner:-no user} on this VM) is not a user ${name}"
             lock_dir "$entry"
-        elif [[ -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
+        elif [[ ! -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
+            continue
+        elif [[ "$2" == home ]]; then
+            [[ "$(getent passwd "$owner" | cut -d: -f6)" -ef "$entry" ]] && continue
+            echo "    Locking ${entry}: it belongs to the agent ${owner}, not to a user" \
+                 "${name}, and ${owner} can read the credentials in it"
+            lock_dir "$entry"
+        else
             echo "WARNING: ${entry} belongs to the agent ${owner}, not to a user ${name}." >&2
             echo "         ${owner} can read it. It is left as it is. If it holds the" >&2
             echo "         files of another agent, lock it:" >&2
