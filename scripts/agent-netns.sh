@@ -23,6 +23,9 @@
 set -euo pipefail
 
 NET_PREFIX="10.200"
+# CONF_DIR and the defaults file below have the same values as
+# NETNS_CONF_DIR and NETNS_DEFAULTS in lib/agent-paths.sh. This file runs
+# from /usr/local/sbin with no repo present, so it cannot source the library.
 CONF_DIR="/etc/slopbot/netns"
 # setup-ai-user.sh writes the prefix it used here.
 # shellcheck source=/dev/null

@@ -14,7 +14,7 @@ alias l='ls -CF'
 # Each agent user has its own directory under WORKSPACE_ROOT, which is set
 # globally via /etc/environment. /etc/profile.d sets WORKSPACE for a login
 # shell; this covers the others.
-export WORKSPACE="${WORKSPACE:-${WORKSPACE_ROOT:-/workspace}/$(id -un)}"
+export WORKSPACE="${WORKSPACE:-${WORKSPACE_ROOT:-/agents/workspace}/$(id -un)}"
 cd "$WORKSPACE" 2>/dev/null || true
 
 # Apptainer and Nextflow image caches, in the workspace. /etc/profile.d sets
