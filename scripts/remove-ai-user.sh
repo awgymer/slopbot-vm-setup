@@ -71,7 +71,7 @@ source "${SCRIPT_DIR}/lib/agent-paths.sh"
 resolve_agents_root
 check_recorded_root
 set_agent_paths "$USER_NAME"
-check_workspace_not_link
+check_no_links
 
 # ---------------------------------------------------------------------------
 # The state and the workspace, which is the last step
@@ -81,8 +81,6 @@ check_workspace_not_link
 # and before it locked the workspace.
 # ---------------------------------------------------------------------------
 finish_state_and_workspace() {
-    local ws_uid ws_gid ws_owner
-
     # A new export that a run left unfinished holds nothing to keep. An
     # export that was not imported stays, also with --purge-workspace: it
     # can hold the only copy of the credentials.
@@ -96,25 +94,36 @@ finish_state_and_workspace() {
 
     [[ -d "$USER_WORKSPACE" ]] || return 0
     # The workspace of an account that is gone belongs to IDs that are free
-    # now, or to root after an earlier run. When its owner and its group are
-    # in use on this VM, it belongs to somebody else, for example after an
-    # error in the name. The lock would take the owner of every file, which
-    # cannot be put back, and the purge would take the files.
-    read -r ws_uid ws_gid < <(stat -c '%u %g' "$USER_WORKSPACE")
-    ws_owner="$(getent passwd "$ws_uid" | cut -d: -f1 || true)"
-    if [[ "$ws_uid" != 0 && -n "$ws_owner" ]] && getent group "$ws_gid" >/dev/null; then
-        echo "WARNING: ${USER_WORKSPACE} belongs to ${ws_owner}, a user on this VM," >&2
-        echo "         not to ${USER_NAME}. It is left as it is. If it holds the files" >&2
+    # now (orphan), or to root after an earlier run (locked). Any other
+    # owner means that it belongs to somebody else, for example after an
+    # error in the name: a user on this VM, or root for a directory that a
+    # person made. The lock would take the owner of every file, which cannot
+    # be put back, and the purge would take the files. Such a directory gets
+    # only the group rule of lock_orphans.
+    classify_dir "$USER_WORKSPACE"
+    if [[ "$DIR_CLASS" != locked && "$DIR_CLASS" != orphan ]]; then
+        echo "WARNING: ${USER_WORKSPACE} belongs to ${DIR_OWNER}, not to ${USER_NAME}." >&2
+        echo "         It is left as it is. If it holds the files of ${USER_NAME}," >&2
         if (( PURGE )); then
-            echo "         of ${USER_NAME}, delete it:" >&2
+            echo "         delete it:" >&2
             echo "           rm -rf ${USER_WORKSPACE}" >&2
         else
-            echo "         of ${USER_NAME}, lock it:" >&2
+            echo "         lock it:" >&2
             echo "           chown -R root:root ${USER_WORKSPACE} && chmod 700 ${USER_WORKSPACE}" >&2
         fi
+        group_rule "$USER_WORKSPACE"
         return 0
     fi
-    if (( PURGE )); then
+    if (( PURGE )) && mountpoint -q -- "$USER_WORKSPACE"; then
+        # A workspace can be a bind mount, as check_no_links advises for a
+        # workspace on another disk. rm would delete the files on that disk,
+        # then stop on the mount point, on each run. So the workspace is
+        # locked, and a person deletes it.
+        echo "==> ${USER_WORKSPACE} is a mount point. Locking it, not deleting it"
+        lock_dir "$USER_WORKSPACE"
+        echo "    To delete it, unmount it, then delete it and the directory that"
+        echo "    was mounted there, and remove the mount from /etc/fstab."
+    elif (( PURGE )); then
         echo "==> Deleting the workspace ${USER_WORKSPACE}"
         rm -rf "$USER_WORKSPACE"
     else
@@ -138,10 +147,7 @@ if id "$USER_NAME" &>/dev/null; then
         echo "ERROR: ${USER_NAME} was not set up by setup-ai-user.sh. Nothing done." >&2
         exit 1
     fi
-    if [[ "$(id -u "$USER_NAME")" -eq 0 || "$USER_NAME" == "${SUDO_USER:-}" ]]; then
-        echo "ERROR: refusing to remove ${USER_NAME}" >&2
-        exit 1
-    fi
+    check_not_protected "$USER_NAME"
     USER_UID="$(id -u "$USER_NAME")"
     USER_GROUP="$(id -gn "$USER_NAME")"
     USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
@@ -228,6 +234,23 @@ if (( USER_EXISTS )); then
     if getent group "$USER_NAME" >/dev/null; then
         delgroup "$USER_NAME" 2>/dev/null || true
     fi
+    # deluser --remove-home removes only regular files, symbolic links and
+    # directories. A socket or a named pipe stays, with the directories
+    # above it, and deluser does not fail. The account is gone, so the UID
+    # that owns what is left is free, and the next account made could get
+    # it. What is left goes when the removed account owned the home. If rm
+    # cannot delete all of it, for example a mount inside, the home is
+    # closed. A home that another owner has is not changed.
+    if [[ -d "$USER_HOME" && ! -L "$USER_HOME" ]] \
+          && [[ "$(stat -c '%u' -- "$USER_HOME")" == "$USER_UID" ]]; then
+        echo "    deluser left part of ${USER_HOME}. Deleting it"
+        rm -rf --one-file-system -- "$USER_HOME" || true
+        if [[ -e "$USER_HOME" ]]; then
+            echo "WARNING: ${USER_HOME} could not be deleted. It is closed: only root" >&2
+            echo "         can enter it. Delete it by hand." >&2
+            close_dir "$USER_HOME"
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -248,8 +271,15 @@ rm -f "$NETNS_CONF"
 # ---------------------------------------------------------------------------
 echo "==> Removing the nftables entry"
 rm -f "$NFT_FILE"
+# The set holds UIDs, not names. When a run stops after deluser and before
+# this step, the UID is free, and a setup can give it to a new agent. The
+# file of that agent then has the same UID, and the element must stay.
 if [[ -n "${USER_UID:-}" ]]; then
-    nft delete element inet agentfilter agent_uids "{ ${USER_UID} }" 2>/dev/null || true
+    if grep -qsE "\{ *${USER_UID} *\}" "${NFT_USER_PREFIX}"*.nft; then
+        echo "    UID ${USER_UID} is in the file of another agent. It stays in the set."
+    else
+        nft delete element inet agentfilter agent_uids "{ ${USER_UID} }" 2>/dev/null || true
+    fi
 fi
 
 # ---------------------------------------------------------------------------

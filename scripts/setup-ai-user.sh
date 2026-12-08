@@ -57,7 +57,22 @@ source "${SCRIPT_DIR}/lib/agent-paths.sh"
 resolve_agents_root
 check_recorded_root
 set_agent_paths "$USER_NAME"
-check_workspace_not_link
+check_no_links
+check_not_protected "$USER_NAME"
+
+# An account that exists, that this script did not make, and that is in an
+# admin group, is the account of a person. The hardening would take its
+# admin groups. An agent that this script made has no admin group, since
+# the hardening removes them.
+if id "$USER_NAME" &>/dev/null && [[ ! -e "$NFT_FILE" && ! -e "$SUDOERS_FILE" ]]; then
+    for grp in $(id -nG "$USER_NAME"); do
+        if [[ "$grp" == sudo || "$grp" == admin || "$grp" == wheel ]]; then
+            echo "ERROR: ${USER_NAME} is in the group ${grp}, and this script did not make" >&2
+            echo "       it. It is the account of a person, not an agent. Nothing done." >&2
+            exit 1
+        fi
+    done
+fi
 
 # The command that runs this script again, for the messages that ask for
 # another run. A root that was given goes in the command: the script records
@@ -75,7 +90,9 @@ rerun_command() {
 # An export of remove-ai-user.sh --keep-dotfiles is imported near the end of
 # this script, and deleted then. When the script stops on an error before
 # that, say that the export is still there, so that nobody deletes it or
-# thinks that it is in the home.
+# thinks that it is in the home. An error that shows the command for the
+# next run puts it in NEXT_COMMAND, so that the warning shows the same one.
+NEXT_COMMAND=""
 warn_export_not_imported() {
     local status=$?
     if (( status != 0 )) && [[ -d "$DOTFILES_EXPORT" ]]; then
@@ -85,7 +102,7 @@ warn_export_not_imported() {
         echo "         They can hold the only copy of ~/.bash_secrets. Do not delete" >&2
         echo "         them. remove-ai-user.sh keeps them too. Correct the error, then" >&2
         echo "         run this script again. The next run imports them:" >&2
-        echo "           $(rerun_command "${SCRIPT_ARGS[@]}")" >&2
+        echo "           ${NEXT_COMMAND:-$(rerun_command "${SCRIPT_ARGS[@]}")}" >&2
     fi
 }
 trap warn_export_not_imported EXIT
@@ -95,12 +112,8 @@ trap warn_export_not_imported EXIT
 # others, such as /tmp or a home, is a wrong value. So is one that others
 # cannot enter, such as /root: the agents must pass through the root, and a
 # change of its mode would open a directory that was closed for a reason.
+# check_no_links has refused a root that is a symbolic link.
 ROOT_IS_NEW=1
-if [[ -L "$AGENTS_ROOT" ]]; then
-    echo "ERROR: ${AGENTS_ROOT} is a symbolic link. Give the directory that it" >&2
-    echo "       points to: AGENTS_ROOT=$(realpath -m -- "$AGENTS_ROOT")" >&2
-    exit 2
-fi
 if [[ -e "$AGENTS_ROOT" ]]; then
     ROOT_IS_NEW=0
     read -r ROOT_OWNER ROOT_PERMS < <(stat -c '%u %A' "$AGENTS_ROOT")
@@ -119,6 +132,34 @@ if [[ -e "$AGENTS_ROOT" ]]; then
         echo "         chmod 755 ${AGENTS_ROOT}" >&2
         exit 2
     fi
+fi
+
+# The record of the root is in /etc/environment, on the boot disk. It does
+# not move with the agents volume. On a new VM, a run without AGENTS_ROOT
+# takes the default root. If the volume of an earlier VM is mounted at
+# another path, the agents would start over in a new, empty root. The old
+# homes and workspaces would keep their numeric IDs, and lock_orphans would
+# not see them, so the next account made could get an old home with its
+# credentials. Stop when this run would make a new root, no root is on
+# record, and a mounted filesystem has a home and a workspace directory at
+# its top, as an agents root has. A filesystem with /etc at its top is the
+# root of a system, such as / or a container that Docker mounted, and is
+# not examined. findmnt shows a space in a path as \x20, so such a path does
+# not match, and is not examined.
+if (( ROOT_IS_NEW && ! AGENTS_ROOT_GIVEN )) && [[ -z "$(recorded_workspace_root)" ]]; then
+    while IFS= read -r mnt; do
+        [[ "$mnt" == / || -d "${mnt}/etc" ]] && continue
+        if [[ -d "${mnt}/home" && -d "${mnt}/workspace" ]]; then
+            echo "ERROR: ${mnt} has home and workspace directories, as an agents root has," >&2
+            echo "       and no agents root is on record on this VM. This run would make" >&2
+            echo "       a new, empty root at ${AGENTS_ROOT}. If ${mnt} is the agents volume" >&2
+            echo "       of an earlier VM, give it as the root:" >&2
+            echo "         sudo AGENTS_ROOT=${mnt} $0 ${SCRIPT_ARGS[*]}" >&2
+            echo "       To make the new root at ${AGENTS_ROOT}, give that as the root:" >&2
+            echo "         sudo AGENTS_ROOT=${AGENTS_ROOT} $0 ${SCRIPT_ARGS[*]}" >&2
+            exit 1
+        fi
+    done < <(findmnt -rn -o TARGET 2>/dev/null || true)
 fi
 
 # The first two octets of the agent networks: each agent gets one /24 under
@@ -180,7 +221,8 @@ if ! id "$USER_NAME" &>/dev/null; then
         echo "       As root, copy what you need out of it. Then remove it, and run" >&2
         echo "       this script again:" >&2
         echo "         rm -rf ${HOME_ROOT}/${USER_NAME}" >&2
-        echo "         $(rerun_command "${SCRIPT_ARGS[@]}")" >&2
+        NEXT_COMMAND="$(rerun_command "${SCRIPT_ARGS[@]}")"
+        echo "         ${NEXT_COMMAND}" >&2
         exit 1
     fi
     # Stop before the account is made, not after: an account that is made
@@ -189,7 +231,8 @@ if ! id "$USER_NAME" &>/dev/null; then
         echo "ERROR: ${USER_WORKSPACE} exists, but there is no user ${USER_NAME}." >&2
         echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
         echo "       another, give them to the new account:" >&2
-        echo "         $(rerun_command --adopt-workspace "$USER_NAME")" >&2
+        NEXT_COMMAND="$(rerun_command --adopt-workspace "$USER_NAME")"
+        echo "         ${NEXT_COMMAND}" >&2
         exit 1
     fi
     adduser --disabled-password --gecos "" --home "${HOME_ROOT}/${USER_NAME}" "$USER_NAME"
@@ -621,8 +664,11 @@ while IFS= read -r entry; do
     # An ext4 volume mounted at the root has a lost+found of its own.
     [[ "$name" == "lost+found" ]] && continue
     # A locked workspace, kept for an agent that has no account now.
-    [[ -d "$entry" && ! -L "$entry" && "$(stat -c '%u %a' "$entry")" == "0 700" ]] && continue
-    if [[ ! -d "$entry" ]] || ! id "$name" &>/dev/null; then
+    if [[ -d "$entry" && ! -L "$entry" ]]; then
+        classify_dir "$entry"
+        [[ "$DIR_CLASS" == locked ]] && continue
+    fi
+    if [[ ! -d "$entry" || -L "$entry" ]] || ! id "$name" &>/dev/null; then
         STRAY="${STRAY}    ${entry}"$'\n'
     fi
 done < <(find "$WORKSPACE_ROOT" -mindepth 1 -maxdepth 1 2>/dev/null)
@@ -661,29 +707,36 @@ fi
 # the new account is a conscious step: --adopt-workspace.
 USER_UID="$(id -u "$USER_NAME")"
 if [[ -d "$USER_WORKSPACE" ]]; then
-    read -r OLD_UID OLD_GID < <(stat -c '%u %g' "$USER_WORKSPACE")
-    if [[ "$OLD_UID" != "$USER_UID" || "$OLD_GID" != "$USER_GID" ]]; then
-        OLD_OWNER="$(getent passwd "$OLD_UID" | cut -d: -f1 || true)"
-        OLD_GROUP="$(getent group "$OLD_GID" | cut -d: -f1 || true)"
-        echo "    ${USER_WORKSPACE} belongs to ${OLD_UID}:${OLD_GID}" \
-             "(${OLD_OWNER:-no user}:${OLD_GROUP:-no group} on this VM)." \
+    # own means that the account owns the top directory. The group must be
+    # the group of the account as well.
+    classify_dir "$USER_WORKSPACE"
+    if [[ "$DIR_CLASS" != own || "$DIR_GID" != "$USER_GID" ]]; then
+        OLD_GROUP="$(getent group "$DIR_GID" | cut -d: -f1 || true)"
+        if [[ "$DIR_CLASS" == orphan ]]; then
+            OLD_OWNER="no user"
+        else
+            OLD_OWNER="$DIR_OWNER"
+        fi
+        echo "    ${USER_WORKSPACE} belongs to ${DIR_UID}:${DIR_GID}" \
+             "(${OLD_OWNER}:${OLD_GROUP:-no group} on this VM)." \
              "${USER_NAME} is ${USER_UID}:${USER_GID}."
         if (( ! ADOPT_WORKSPACE )); then
             echo "ERROR: ${USER_NAME} does not own its workspace." >&2
             echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
             echo "       another, give them to this account:" >&2
-            echo "         $(rerun_command --adopt-workspace "$USER_NAME")" >&2
+            NEXT_COMMAND="$(rerun_command --adopt-workspace "$USER_NAME")"
+            echo "         ${NEXT_COMMAND}" >&2
             exit 1
         fi
-        echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"
+        echo "==> Adopting ${USER_WORKSPACE}: ${DIR_UID}:${DIR_GID} -> ${USER_UID}:${USER_GID}"
         # Close the top directory first. The old IDs can belong to an agent
         # that runs on this VM. With the directory open, that agent could
         # put a symlink in place of a directory during the pass, and send
         # the change of owner to a file outside the workspace. Root now
         # owns the top directory, so nobody else can enter it or change
-        # its entries.
-        chown root:root "$USER_WORKSPACE"
-        chmod u=rwx,go=,g-s "$USER_WORKSPACE"
+        # its entries. This is the close of lock_dir, so a pass that is
+        # interrupted leaves a workspace that classify_dir reads as locked.
+        close_dir "$USER_WORKSPACE"
         # Every file goes to the new account, whoever had it before. find
         # lists only the entries of the top directory, which is closed.
         # chown -R goes down from each of them. It does not follow

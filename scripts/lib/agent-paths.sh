@@ -9,9 +9,11 @@
 #                                STATE_ROOT
 #   set_agent_paths <username>   sets the paths of one agent
 #
-# setup-ai-user.sh and remove-ai-user.sh also call check_recorded_root and
-# check_workspace_not_link, since they act on the workspaces, and use
-# lock_dir and lock_orphans.
+# setup-ai-user.sh and remove-ai-user.sh also call check_recorded_root,
+# check_no_links and check_not_protected, since they act on the accounts and
+# the workspaces. classify_dir is the one place that reads the state of a
+# workspace or a home from its owner, group and mode. lock_orphans, the
+# removal, the scan of the workspace root and the adoption act on its answer.
 #
 # agent-netns.sh is installed to /usr/local/sbin and runs at boot with no
 # repo present, so it keeps its own copy of NETNS_CONF_DIR.
@@ -110,93 +112,254 @@ check_recorded_root() {
     fi
     echo "         mkdir -p ${WORKSPACE_ROOT}" >&2
     echo "         mv ${recorded}/<username> ${WORKSPACE_ROOT}/<username>" >&2
-    echo "       Then remove the old record, and run this script again:" >&2
-    echo "         sed -i '/^WORKSPACE_ROOT=/d' /etc/environment" >&2
+    # The new root goes on record at once. A record that is only deleted
+    # lets a run without AGENTS_ROOT take the default root, and give each
+    # agent an empty workspace there. One sed command deletes the old line
+    # and adds the new one, so that sudo in front of it is enough, and a
+    # failure cannot leave the file with no record. The a command takes its
+    # text as it is, also & and |. %q quotes the path for the shell.
+    echo "       Then replace the record, and run this script again:" >&2
+    echo "         sed -i -e '\$a WORKSPACE_ROOT='$(printf '%q' "$WORKSPACE_ROOT")" \
+         "-e '/^WORKSPACE_ROOT=/d' /etc/environment" >&2
     exit 1
 }
 
 # ---------------------------------------------------------------------------
-# Lock a workspace or a home that has no account: everything in it goes to
-# root, and the top directory to mode 700. A new account gets the lowest
-# free UID, so files that keep the IDs of an account that is gone would
-# belong to the next agent made. setup-ai-user.sh --adopt-workspace gives
-# the files of a workspace to the new account of the name. A home is not
-# adopted: it stays root's until a person deletes it.
+# Stop when the agents root, the home root, the workspace root or the
+# workspace of the agent is a symbolic link. find does not go through a link
+# that is its start point, and stat examines the link, not the directory. So
+# lock_orphans, the scan of the workspace root, the adoption, the lock and
+# the purge would not see the files. set_agent_paths must have run.
+# ---------------------------------------------------------------------------
+check_no_links() {
+    local path target
+    for path in "$AGENTS_ROOT" "$HOME_ROOT" "$WORKSPACE_ROOT" "$USER_WORKSPACE"; do
+        [[ -L "$path" ]] || continue
+        target="$(realpath -m -- "$path")"
+        echo "ERROR: ${path} is a symbolic link to ${target}." >&2
+        if [[ ! -d "$target" ]]; then
+            # The usual cause is a disk that is not mounted. After an rm, the
+            # scripts would make a new, empty directory, and the files on
+            # that disk would stay out of reach of the lock.
+            echo "       ${target} does not exist. If it is on a disk that is not" >&2
+            echo "       mounted, mount the disk, then run this script again." >&2
+            echo "       Remove the link only if the directory is gone for good." >&2
+            exit 1
+        fi
+        echo "       It must be a directory. Put the directory in the place of the" >&2
+        echo "       link, then run this script again:" >&2
+        if [[ "$(stat -c '%d' -- "$target")" == "$(stat -c '%d' -- "$(dirname -- "$path")")" ]]; then
+            # The same filesystem: mv only renames the directory.
+            echo "         rm ${path}" >&2
+            echo "         mv ${target} ${path}" >&2
+        else
+            # Another filesystem, often the reason for the link: mv would
+            # copy every file. A bind mount copies nothing.
+            echo "         rm ${path}" >&2
+            echo "         mkdir ${path}" >&2
+            echo "         mount --bind ${target} ${path}" >&2
+            echo "       Add the bind mount to /etc/fstab as well, so that it is there" >&2
+            echo "       after a reboot." >&2
+        fi
+        # With a root on record, another root stops check_recorded_root, so
+        # this advice is only for a VM that has no agents yet.
+        if [[ "$path" == "$AGENTS_ROOT" && -z "$(recorded_workspace_root)" ]]; then
+            echo "       Or give the directory as the root: AGENTS_ROOT=${target}" >&2
+        fi
+        exit 1
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Stop for a name that an agent cannot have: root, ubuntu, the user who ran
+# sudo, or an account outside the range 1000 to 59999, in which adduser
+# makes a normal account, such as a system account or nobody.
+# setup-ai-user.sh would take the groups of the account, such as sudo, and
+# remove-ai-user.sh would delete it. The scripts give ubuntu the workspace
+# root and every agent group, so the name ubuntu is refused also when there
+# is no such account.
+#   check_not_protected <username>
+# ---------------------------------------------------------------------------
+check_not_protected() {
+    local uid refuse=0
+    if [[ "$1" == root || "$1" == ubuntu || "$1" == "${SUDO_USER:-}" ]]; then
+        refuse=1
+    fi
+    if id "$1" &>/dev/null; then
+        uid="$(id -u "$1")"
+        if (( uid < 1000 || uid > 59999 )); then
+            refuse=1
+        fi
+    fi
+    if (( refuse )); then
+        echo "ERROR: ${1} is root, ubuntu, the user who ran sudo, or a system" >&2
+        echo "       account. It cannot be an agent. Nothing done." >&2
+        exit 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# What a workspace or a home is, from its owner, group and mode. This is the
+# one place that reads that state. The callers decide what to do with it.
+#   classify_dir <dir>
+# The name of the directory is the name of the agent that it is for. Sets
+# DIR_CLASS to one of:
+#   locked   Root owns it, and group and others have no access. lock_dir
+#            made it so, or the adoption closed it.
+#   root     Root owns it, and it is open to group or others. A person made
+#            it. It is not locked, and not deleted.
+#   own      The account with the name of the directory owns it.
+#   orphan   Its owner is no one on this VM. The next account made can get
+#            that UID, and with it the files.
+#   agent    Its owner is an agent of another name.
+#   user     Its owner is a user of another name that is not an agent.
+# Also sets:
+#   DIR_UID, DIR_GID    The numeric IDs.
+#   DIR_OWNER           The name of the owner, or the UID when there is none.
+#   DIR_GROUP_FREE      1 when the group is no group on this VM. The next
+#                       account made can get that GID, and reach the files.
+#   DIR_OWNER_HOME      1 when the directory is the home of its owner in the
+#                       passwd database.
+# ---------------------------------------------------------------------------
+classify_dir() {
+    local name mode home
+    name="${1##*/}"
+    read -r DIR_UID DIR_GID mode < <(stat -c '%u %g %a' -- "$1")
+    DIR_OWNER="$DIR_UID"
+    DIR_GROUP_FREE=0
+    DIR_OWNER_HOME=0
+    getent group "$DIR_GID" >/dev/null || DIR_GROUP_FREE=1
+    if [[ "$DIR_UID" == 0 ]]; then
+        DIR_OWNER=root
+        # The last two octal digits are group and others.
+        if (( (8#$mode & 8#077) == 0 )); then
+            DIR_CLASS=locked
+        else
+            DIR_CLASS=root
+        fi
+        return 0
+    fi
+    # id takes a number as a UID, so only a real user name is looked up.
+    if [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] && id "$name" &>/dev/null \
+          && [[ "$DIR_UID" == "$(id -u "$name")" ]]; then
+        DIR_OWNER="$name"
+        DIR_CLASS=own
+        return 0
+    fi
+    DIR_OWNER="$(getent passwd "$DIR_UID" | cut -d: -f1 || true)"
+    if [[ -z "$DIR_OWNER" ]]; then
+        DIR_OWNER="$DIR_UID"
+        DIR_CLASS=orphan
+        return 0
+    fi
+    home="$(getent passwd "$DIR_OWNER" | cut -d: -f6 || true)"
+    if [[ -n "$home" && "$home" -ef "$1" ]]; then
+        DIR_OWNER_HOME=1
+    fi
+    if [[ -e "${NFT_USER_PREFIX}${DIR_OWNER}.nft" ]]; then
+        DIR_CLASS=agent
+    else
+        DIR_CLASS=user
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Close a directory: root:root, and no access for group or others. Then
+# nobody but root can enter it or change its entries. classify_dir reads
+# the result as locked. go= also clears the sticky bit, and g-s is explicit,
+# since chmod keeps the setgid bit of a directory otherwise.
+#   close_dir <dir>
+# ---------------------------------------------------------------------------
+close_dir() {
+    chown root:root "$1"
+    chmod u=rwx,go=,g-s "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Lock a workspace or a home: everything in it goes to root, and the top
+# directory is closed. A new account gets the lowest free UID, so files that
+# keep the IDs of an account that is gone would belong to the next agent
+# made. setup-ai-user.sh --adopt-workspace gives the files of a workspace to
+# the new account of the name. A home is not adopted: it stays root's until
+# a person deletes it.
 #   lock_dir <dir>
 # ---------------------------------------------------------------------------
 lock_dir() {
     # The top directory first, so that the directory is closed while the
     # pass over its files runs, and stays closed if the pass is interrupted.
-    # g-s is explicit: chmod keeps the setgid bit of a directory otherwise.
     # -h changes a link itself, not what it points to, as in the adoption
     # pass of setup-ai-user.sh.
-    chown root:root "$1"
-    chmod u=rwx,go=,g-s "$1"
+    close_dir "$1"
     chown -R -h root:root "$1"
 }
 
 # ---------------------------------------------------------------------------
 # Lock each directory in a root of workspaces or homes that a new account
-# could get by its numeric IDs. A directory is left alone when root owns it,
-# or when the account of its name owns it. Of the others, one is locked when
-# its owner is no one on this VM.
+# could get by its numeric IDs. setup-ai-user.sh calls this before it makes
+# an account. By the class that classify_dir gives:
 #
-# When the owner is a user on this VM, the lock would take the owners of all
-# the files, and they cannot be put back. Such a directory can be one that
-# the admin user made. Only its group is a risk: when the group is no one on
-# this VM, the files go to the group root, and keep their owners.
+#   orphan   A lock.
+#   agent,   In a home root, a lock, unless the directory is the home of its
+#   user     owner in the passwd database. A home holds the credentials of an
+#            account, and its owner can read them. The owner has the UID of
+#            the old account only by chance.
+#            In a workspace root, no lock: no new account can get the owner,
+#            since that ID is in use, and the directory can be one that a
+#            person made for that user. A workspace that an agent owns gets
+#            a warning, since the agent can read it.
+#   own,     Nothing.
+#   root,
+#   locked
 #
-# A directory that an agent of another name owns depends on the kind of root:
-#
-#   workspace   A warning and no lock. No new account can get its owner,
-#               since that ID is in use, and the directory can be one that a
-#               person made for that agent. The agent can read it, so the
-#               warning shows how to lock it by hand.
-#   home        A lock. A home holds the credentials of its account, and the
-#               agent that owns it can read them. The home that the passwd
-#               database gives for that agent is its own, and is left.
+# A directory that is not locked, and whose group is no group on this VM,
+# goes to the group root. Its files keep their owners: the lock would take
+# them, and they cannot be put back.
 #   lock_orphans <root> workspace|home [<name to skip>]
 # ---------------------------------------------------------------------------
 lock_orphans() {
-    local entry name uid gid owner
+    local entry name
     [[ -d "$1" ]] || return 0
     while IFS= read -r entry; do
         name="${entry##*/}"
         [[ "$name" == "lost+found" || "$name" == "${3:-}" ]] && continue
-        read -r uid gid < <(stat -c '%u %g' "$entry")
-        [[ "$uid" == 0 ]] && continue
-        # id takes a number as a UID, so only a real user name is looked up.
-        if [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] && id "$name" &>/dev/null \
-              && [[ "$uid" == "$(id -u "$name")" ]]; then
-            continue
-        fi
-        owner="$(getent passwd "$uid" | cut -d: -f1 || true)"
-        if [[ -z "$owner" ]]; then
-            echo "    Locking ${entry}: its owner ${uid} is no user on this VM"
-            lock_dir "$entry"
-            continue
-        fi
-        if [[ -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
-            if [[ "$2" == home ]]; then
-                if ! [[ "$(getent passwd "$owner" | cut -d: -f6)" -ef "$entry" ]]; then
-                    echo "    Locking ${entry}: it belongs to the agent ${owner}, not to a" \
-                         "user ${name}, and ${owner} can read the credentials in it"
+        classify_dir "$entry"
+        case "$DIR_CLASS" in
+            orphan)
+                echo "    Locking ${entry}: its owner ${DIR_OWNER} is no user on this VM"
+                lock_dir "$entry"
+                continue
+                ;;
+            agent|user)
+                if [[ "$2" == home ]] && (( ! DIR_OWNER_HOME )); then
+                    echo "    Locking ${entry}: it belongs to ${DIR_OWNER}, not to a user" \
+                         "${name}, and ${DIR_OWNER} can read the credentials in it"
                     lock_dir "$entry"
                     continue
                 fi
-            else
-                echo "WARNING: ${entry} belongs to the agent ${owner}, not to a user ${name}." >&2
-                echo "         ${owner} can read it. It is left as it is. If it holds the" >&2
-                echo "         files of another agent, lock it:" >&2
-                echo "           chown -R root:root ${entry} && chmod 700 ${entry}" >&2
-            fi
-        fi
-        if ! getent group "$gid" >/dev/null; then
-            echo "    Giving ${entry} to the group root: its group ${gid} is no group" \
-                 "on this VM. Its owner ${owner} stays"
-            chgrp -R -h root "$entry"
-        fi
+                if [[ "$2" == workspace && "$DIR_CLASS" == agent ]]; then
+                    echo "WARNING: ${entry} belongs to the agent ${DIR_OWNER}, not to a user ${name}." >&2
+                    echo "         ${DIR_OWNER} can read it. It is left as it is. If it holds the" >&2
+                    echo "         files of another agent, lock it:" >&2
+                    echo "           chown -R root:root ${entry} && chmod 700 ${entry}" >&2
+                fi
+                ;;
+        esac
+        group_rule "$entry"
     done < <(find "$1" -mindepth 1 -maxdepth 1 -type d)
+}
+
+# ---------------------------------------------------------------------------
+# The group rule, for a directory that is not locked. When its group is no
+# group on this VM, the next account made can get that GID, and reach the
+# files through the group. The files go to the group root, and keep their
+# owners. classify_dir must have run on the directory.
+#   group_rule <dir>
+# ---------------------------------------------------------------------------
+group_rule() {
+    (( DIR_GROUP_FREE )) || return 0
+    echo "    Giving ${1} to the group root: its group ${DIR_GID} is no group" \
+         "on this VM. Its owner ${DIR_OWNER} stays"
+    chgrp -R -h root "$1"
 }
 
 # ---------------------------------------------------------------------------
@@ -211,25 +374,6 @@ set_agent_paths() {
     SUDOERS_FILE="${SUDOERS_USER_PREFIX}${user}"
     NETNS_CONF="${NETNS_CONF_DIR}/${user}"
     STATE_DIR="${DOTFILE_STATE_ROOT}/${user}"
-}
-
-# ---------------------------------------------------------------------------
-# Stop when the workspace of the agent is a symbolic link. stat and find
-# examine the link and not the directory that it points to, so the adoption,
-# the lock and the purge would miss the files. set_agent_paths must have run.
-# ---------------------------------------------------------------------------
-check_workspace_not_link() {
-    local target
-    [[ -L "$USER_WORKSPACE" ]] || return 0
-    target="$(realpath -m -- "$USER_WORKSPACE")"
-    echo "ERROR: ${USER_WORKSPACE} is a symbolic link to ${target}." >&2
-    echo "       A workspace must be a directory. Put the directory in the place" >&2
-    echo "       of the link, then run this script again:" >&2
-    echo "         rm ${USER_WORKSPACE}" >&2
-    if [[ -d "$target" ]]; then
-        echo "         mv ${target} ${USER_WORKSPACE}" >&2
-    fi
-    exit 1
 }
 
 # ---------------------------------------------------------------------------
