@@ -18,6 +18,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_ARGS=("$@")
 ADOPT_WORKSPACE=0
 USER_NAME=""
 for arg in "$@"; do
@@ -56,6 +57,20 @@ source "${SCRIPT_DIR}/lib/agent-paths.sh"
 resolve_agents_root
 check_recorded_root
 set_agent_paths "$USER_NAME"
+check_workspace_not_link
+
+# The command that runs this script again, for the messages that ask for
+# another run. A root that was given goes in the command: the script records
+# the root only after it makes the account, and a run without it takes the
+# default. sudo does not keep AGENTS_ROOT from the environment.
+#   rerun_command <argument>...
+rerun_command() {
+    if (( AGENTS_ROOT_GIVEN )); then
+        echo "sudo AGENTS_ROOT=${AGENTS_ROOT} $0 $*"
+    else
+        echo "$(basename "$0") $*"
+    fi
+}
 
 # An export of remove-ai-user.sh --keep-dotfiles is imported near the end of
 # this script, and deleted then. When the script stops on an error before
@@ -68,8 +83,9 @@ warn_export_not_imported() {
         echo "WARNING: this script stopped before it imported the dotfile changes in" >&2
         echo "         ${DOTFILES_EXPORT}." >&2
         echo "         They can hold the only copy of ~/.bash_secrets. Do not delete" >&2
-        echo "         them. Correct the error, then run this script again: the" >&2
-        echo "         next run imports them. remove-ai-user.sh keeps them too." >&2
+        echo "         them. remove-ai-user.sh keeps them too. Correct the error, then" >&2
+        echo "         run this script again. The next run imports them:" >&2
+        echo "           $(rerun_command "${SCRIPT_ARGS[@]}")" >&2
     fi
 }
 trap warn_export_not_imported EXIT
@@ -164,6 +180,7 @@ if ! id "$USER_NAME" &>/dev/null; then
         echo "       As root, copy what you need out of it. Then remove it, and run" >&2
         echo "       this script again:" >&2
         echo "         rm -rf ${HOME_ROOT}/${USER_NAME}" >&2
+        echo "         $(rerun_command "${SCRIPT_ARGS[@]}")" >&2
         exit 1
     fi
     # Stop before the account is made, not after: an account that is made
@@ -172,7 +189,7 @@ if ! id "$USER_NAME" &>/dev/null; then
         echo "ERROR: ${USER_WORKSPACE} exists, but there is no user ${USER_NAME}." >&2
         echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
         echo "       another, give them to the new account:" >&2
-        echo "         $(basename "$0") --adopt-workspace ${USER_NAME}" >&2
+        echo "         $(rerun_command --adopt-workspace "$USER_NAME")" >&2
         exit 1
     fi
     adduser --disabled-password --gecos "" --home "${HOME_ROOT}/${USER_NAME}" "$USER_NAME"
@@ -195,10 +212,25 @@ fi
 # the same root back, and does not use the default.
 # ---------------------------------------------------------------------------
 echo "==> Setting global WORKSPACE_ROOT env var"
-if grep -q '^WORKSPACE_ROOT=' /etc/environment 2>/dev/null; then
-    sed -i "s|^WORKSPACE_ROOT=.*|WORKSPACE_ROOT=${WORKSPACE_ROOT}|" /etc/environment
-else
-    echo "WORKSPACE_ROOT=${WORKSPACE_ROOT}" >> /etc/environment
+# The old line goes, and a new line is added. The path is not given to sed,
+# since sed gives a meaning to characters that a path can hold, such as &.
+if [[ -f /etc/environment ]]; then
+    sed -i '/^WORKSPACE_ROOT=/d' /etc/environment
+fi
+echo "WORKSPACE_ROOT=${WORKSPACE_ROOT}" >> /etc/environment
+
+# adduser makes a private group for each user, with the name of the user.
+# The workspace goes to that group, and ubuntu joins it, so the group must
+# belong to this agent alone. Stop if the account was made some other way
+# and shares its primary group, since every user of that group would reach
+# the workspace. A new account always passes, so this cannot leave an
+# account without the hardening.
+USER_GROUP="$(id -gn "$USER_NAME")"
+if [[ "$USER_GROUP" != "$USER_NAME" ]]; then
+    echo "ERROR: the primary group of ${USER_NAME} is '${USER_GROUP}', not a private group." >&2
+    echo "       Give ${USER_NAME} its own group, then run this script again:" >&2
+    echo "         groupadd ${USER_NAME} && usermod -g ${USER_NAME} ${USER_NAME}" >&2
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -241,9 +273,18 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Creating directories for ${USER_NAME}"
 chmod 700 "$USER_HOME"
-mkdir -p "${USER_HOME}/.ssh"
+# The agent owns its home, so it can put a symbolic link in the place of
+# ~/.ssh. chmod follows a link, so the agent runs mkdir and chmod: a link
+# can then change only what the agent can change already. chown -R changes
+# a link itself, not what it points to.
+if [[ -L "${USER_HOME}/.ssh" ]]; then
+    echo "ERROR: ${USER_HOME}/.ssh is a symbolic link. Remove it, then run this" >&2
+    echo "       script again." >&2
+    exit 1
+fi
+runuser -u "$USER_NAME" -- mkdir -p "${USER_HOME}/.ssh"
 chown -R "$USER_NAME:$USER_NAME" "${USER_HOME}/.ssh"
-chmod 700 "${USER_HOME}/.ssh"
+runuser -u "$USER_NAME" -- chmod 700 "${USER_HOME}/.ssh"
 # No authorized_keys is written, so there is no direct SSH login path in.
 # Access is intended via `su - ${USER_NAME}` from your sudo user.
 # If you DO want key-based SSH, drop a public key here:
@@ -601,18 +642,7 @@ else
     chmod 751 "$WORKSPACE_ROOT"
 fi
 
-# adduser makes a private group for each user, with the name of the user.
-# The workspace goes to that group, and ubuntu joins it, so the group must
-# belong to this agent alone. Stop if the account was made some other way
-# and shares its primary group, since every user of that group would reach
-# the workspace.
-USER_GROUP="$(id -gn "$USER_NAME")"
-if [[ "$USER_GROUP" != "$USER_NAME" ]]; then
-    echo "ERROR: the primary group of ${USER_NAME} is '${USER_GROUP}', not a private group." >&2
-    echo "       Give ${USER_NAME} its own group, then run this script again:" >&2
-    echo "         groupadd ${USER_NAME} && usermod -g ${USER_NAME} ${USER_NAME}" >&2
-    exit 1
-fi
+# The check that the group is private is further up, after the account.
 # getent group lists only the supplementary members. A user whose primary
 # group this is appears in the passwd database instead, so look in both.
 USER_GID="$(id -g "$USER_NAME")"
@@ -642,7 +672,7 @@ if [[ -d "$USER_WORKSPACE" ]]; then
             echo "ERROR: ${USER_NAME} does not own its workspace." >&2
             echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
             echo "       another, give them to this account:" >&2
-            echo "         $(basename "$0") --adopt-workspace ${USER_NAME}" >&2
+            echo "         $(rerun_command --adopt-workspace "$USER_NAME")" >&2
             exit 1
         fi
         echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"

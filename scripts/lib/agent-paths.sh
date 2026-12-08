@@ -9,8 +9,9 @@
 #                                STATE_ROOT
 #   set_agent_paths <username>   sets the paths of one agent
 #
-# setup-ai-user.sh and remove-ai-user.sh also call check_recorded_root, since
-# they act on the workspaces, and use lock_dir and lock_orphans.
+# setup-ai-user.sh and remove-ai-user.sh also call check_recorded_root and
+# check_workspace_not_link, since they act on the workspaces, and use
+# lock_dir and lock_orphans.
 #
 # agent-netns.sh is installed to /usr/local/sbin and runs at boot with no
 # repo present, so it keeps its own copy of NETNS_CONF_DIR.
@@ -42,7 +43,7 @@ resolve_agents_root() {
     AGENTS_ROOT_GIVEN=0
     [[ -n "${AGENTS_ROOT:-}" ]] && AGENTS_ROOT_GIVEN=1
     if [[ -z "${AGENTS_ROOT:-}" ]]; then
-        from_env="$(sed -n 's/^WORKSPACE_ROOT=//p' /etc/environment 2>/dev/null | tail -1)"
+        from_env="$(recorded_workspace_root)"
         if [[ "$from_env" == /*/workspace ]]; then
             AGENTS_ROOT="${from_env%/workspace}"
         fi
@@ -64,6 +65,25 @@ resolve_agents_root() {
 }
 
 # ---------------------------------------------------------------------------
+# The workspace root that /etc/environment records, or nothing. pam_env
+# accepts a value in quotes, and a person can add a slash at the end. So the
+# quotes go, and the path is made canonical. resolve_agents_root and
+# check_recorded_root then compare the same value.
+# ---------------------------------------------------------------------------
+recorded_workspace_root() {
+    local value
+    value="$(sed -n 's/^WORKSPACE_ROOT=//p' /etc/environment 2>/dev/null | tail -1)"
+    # One pair of quotes, double or single, around the full value.
+    if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+        value="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$value" == /* ]]; then
+        value="$(realpath -ms -- "$value")"
+    fi
+    echo "$value"
+}
+
+# ---------------------------------------------------------------------------
 # Stop when /etc/environment records a workspace root other than the one in
 # use. That is a VM from before the agents root, with WORKSPACE_ROOT=/workspace,
 # or an override that does not agree with an earlier run. To go on would give
@@ -72,15 +92,15 @@ resolve_agents_root() {
 # ---------------------------------------------------------------------------
 check_recorded_root() {
     local recorded
-    recorded="$(sed -n 's/^WORKSPACE_ROOT=//p' /etc/environment 2>/dev/null | tail -1)"
-    if [[ -z "$recorded" || "${recorded%/}" == "$WORKSPACE_ROOT" ]]; then
+    recorded="$(recorded_workspace_root)"
+    if [[ -z "$recorded" || "$recorded" == "$WORKSPACE_ROOT" ]]; then
         return
     fi
     echo "ERROR: /etc/environment has WORKSPACE_ROOT=${recorded}, but the workspaces" >&2
     echo "       go in ${WORKSPACE_ROOT}. The agents of this VM use ${recorded}." >&2
     # A root that was given, against a record that the scripts can read back:
     # the usual cause is a wrong value, and the cure is to leave it out.
-    if (( AGENTS_ROOT_GIVEN )) && [[ "${recorded%/}" == /*/workspace ]]; then
+    if (( AGENTS_ROOT_GIVEN )) && [[ "$recorded" == /*/workspace ]]; then
         echo "       AGENTS_ROOT=${AGENTS_ROOT} was given. To use the recorded root, run" >&2
         echo "       this script again without AGENTS_ROOT." >&2
         echo "       To move the workspaces to ${WORKSPACE_ROOT} instead, stop the" >&2
@@ -89,7 +109,7 @@ check_recorded_root() {
         echo "       To move them, stop the agents, then for each agent:" >&2
     fi
     echo "         mkdir -p ${WORKSPACE_ROOT}" >&2
-    echo "         mv ${recorded%/}/<username> ${WORKSPACE_ROOT}/<username>" >&2
+    echo "         mv ${recorded}/<username> ${WORKSPACE_ROOT}/<username>" >&2
     echo "       Then remove the old record, and run this script again:" >&2
     echo "         sed -i '/^WORKSPACE_ROOT=/d' /etc/environment" >&2
     exit 1
@@ -119,16 +139,19 @@ lock_dir() {
 # Lock each directory in a root of workspaces or homes that a new account
 # could get by its numeric IDs. A directory is left alone when root owns it,
 # or when the account of its name owns it. Of the others, one is locked when
-# its owner or its group is no one on this VM. A directory of the admin user
-# is not a risk and is left.
+# its owner is no one on this VM.
+#
+# When the owner is a user on this VM, the lock would take the owners of all
+# the files, and they cannot be put back. Such a directory can be one that
+# the admin user made. Only its group is a risk: when the group is no one on
+# this VM, the files go to the group root, and keep their owners.
 #
 # A directory that an agent of another name owns depends on the kind of root:
 #
-#   workspace   A warning and no lock. No new account can get it, since its
-#               IDs are in use. The lock would also take the owners of all
-#               its files, which cannot be put back, and the directory can
-#               be one that a person made for that agent. The agent can read
-#               it, so the warning shows how to lock it by hand.
+#   workspace   A warning and no lock. No new account can get its owner,
+#               since that ID is in use, and the directory can be one that a
+#               person made for that agent. The agent can read it, so the
+#               warning shows how to lock it by hand.
 #   home        A lock. A home holds the credentials of its account, and the
 #               agent that owns it can read them. The home that the passwd
 #               database gives for that agent is its own, and is left.
@@ -148,22 +171,30 @@ lock_orphans() {
             continue
         fi
         owner="$(getent passwd "$uid" | cut -d: -f1 || true)"
-        if [[ -z "$owner" ]] || ! getent group "$gid" >/dev/null; then
-            echo "    Locking ${entry}: its owner ${uid}:${gid}" \
-                 "(${owner:-no user} on this VM) is not a user ${name}"
+        if [[ -z "$owner" ]]; then
+            echo "    Locking ${entry}: its owner ${uid} is no user on this VM"
             lock_dir "$entry"
-        elif [[ ! -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
             continue
-        elif [[ "$2" == home ]]; then
-            [[ "$(getent passwd "$owner" | cut -d: -f6)" -ef "$entry" ]] && continue
-            echo "    Locking ${entry}: it belongs to the agent ${owner}, not to a user" \
-                 "${name}, and ${owner} can read the credentials in it"
-            lock_dir "$entry"
-        else
-            echo "WARNING: ${entry} belongs to the agent ${owner}, not to a user ${name}." >&2
-            echo "         ${owner} can read it. It is left as it is. If it holds the" >&2
-            echo "         files of another agent, lock it:" >&2
-            echo "           chown -R root:root ${entry} && chmod 700 ${entry}" >&2
+        fi
+        if [[ -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
+            if [[ "$2" == home ]]; then
+                if ! [[ "$(getent passwd "$owner" | cut -d: -f6)" -ef "$entry" ]]; then
+                    echo "    Locking ${entry}: it belongs to the agent ${owner}, not to a" \
+                         "user ${name}, and ${owner} can read the credentials in it"
+                    lock_dir "$entry"
+                    continue
+                fi
+            else
+                echo "WARNING: ${entry} belongs to the agent ${owner}, not to a user ${name}." >&2
+                echo "         ${owner} can read it. It is left as it is. If it holds the" >&2
+                echo "         files of another agent, lock it:" >&2
+                echo "           chown -R root:root ${entry} && chmod 700 ${entry}" >&2
+            fi
+        fi
+        if ! getent group "$gid" >/dev/null; then
+            echo "    Giving ${entry} to the group root: its group ${gid} is no group" \
+                 "on this VM. Its owner ${owner} stays"
+            chgrp -R -h root "$entry"
         fi
     done < <(find "$1" -mindepth 1 -maxdepth 1 -type d)
 }
@@ -180,6 +211,25 @@ set_agent_paths() {
     SUDOERS_FILE="${SUDOERS_USER_PREFIX}${user}"
     NETNS_CONF="${NETNS_CONF_DIR}/${user}"
     STATE_DIR="${DOTFILE_STATE_ROOT}/${user}"
+}
+
+# ---------------------------------------------------------------------------
+# Stop when the workspace of the agent is a symbolic link. stat and find
+# examine the link and not the directory that it points to, so the adoption,
+# the lock and the purge would miss the files. set_agent_paths must have run.
+# ---------------------------------------------------------------------------
+check_workspace_not_link() {
+    local target
+    [[ -L "$USER_WORKSPACE" ]] || return 0
+    target="$(realpath -m -- "$USER_WORKSPACE")"
+    echo "ERROR: ${USER_WORKSPACE} is a symbolic link to ${target}." >&2
+    echo "       A workspace must be a directory. Put the directory in the place" >&2
+    echo "       of the link, then run this script again:" >&2
+    echo "         rm ${USER_WORKSPACE}" >&2
+    if [[ -d "$target" ]]; then
+        echo "         mv ${target} ${USER_WORKSPACE}" >&2
+    fi
+    exit 1
 }
 
 # ---------------------------------------------------------------------------

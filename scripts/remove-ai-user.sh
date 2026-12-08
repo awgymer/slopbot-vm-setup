@@ -24,7 +24,9 @@
 # the files filled in from templates such as .bash_secrets, before the home
 # goes. sync-ai-user.sh --export does the work. The export sits in
 # <agents root>/state/<username>/dotfiles, which is root's, and
-# setup-ai-user.sh imports it when it makes the account again.
+# setup-ai-user.sh imports it when it makes the account again. An export
+# that setup-ai-user.sh did not import stays, also with --purge-workspace:
+# it can hold the only copy of the credentials.
 #
 set -euo pipefail
 
@@ -57,10 +59,6 @@ if [[ ! "$USER_NAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
     echo "ERROR: '${USER_NAME}' is not a valid user name" >&2
     exit 2
 fi
-if (( PURGE && KEEP_DOTFILES )); then
-    echo "ERROR: --purge-workspace and --keep-dotfiles do not go together" >&2
-    exit 2
-fi
 if [[ $EUID -ne 0 ]]; then
     echo "ERROR: run as root" >&2
     exit 2
@@ -73,6 +71,7 @@ source "${SCRIPT_DIR}/lib/agent-paths.sh"
 resolve_agents_root
 check_recorded_root
 set_agent_paths "$USER_NAME"
+check_workspace_not_link
 
 # ---------------------------------------------------------------------------
 # The state and the workspace, which is the last step
@@ -82,11 +81,13 @@ set_agent_paths "$USER_NAME"
 # and before it locked the workspace.
 # ---------------------------------------------------------------------------
 finish_state_and_workspace() {
-    # A new export that a run left unfinished holds nothing to keep.
+    local ws_uid ws_gid ws_owner
+
+    # A new export that a run left unfinished holds nothing to keep. An
+    # export that was not imported stays, also with --purge-workspace: it
+    # can hold the only copy of the credentials.
     rm -rf "${DOTFILES_EXPORT}.new"
-    if (( PURGE )); then
-        rm -rf "$USER_STATE"
-    elif [[ -d "$DOTFILES_EXPORT" ]]; then
+    if [[ -d "$DOTFILES_EXPORT" ]]; then
         echo "==> Keeping the dotfile changes in ${DOTFILES_EXPORT}"
         echo "    setup-ai-user.sh imports them when it makes ${USER_NAME} again."
         echo "    To drop them:  rm -rf ${DOTFILES_EXPORT}"
@@ -94,6 +95,25 @@ finish_state_and_workspace() {
     rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
 
     [[ -d "$USER_WORKSPACE" ]] || return 0
+    # The workspace of an account that is gone belongs to IDs that are free
+    # now, or to root after an earlier run. When its owner and its group are
+    # in use on this VM, it belongs to somebody else, for example after an
+    # error in the name. The lock would take the owner of every file, which
+    # cannot be put back, and the purge would take the files.
+    read -r ws_uid ws_gid < <(stat -c '%u %g' "$USER_WORKSPACE")
+    ws_owner="$(getent passwd "$ws_uid" | cut -d: -f1 || true)"
+    if [[ "$ws_uid" != 0 && -n "$ws_owner" ]] && getent group "$ws_gid" >/dev/null; then
+        echo "WARNING: ${USER_WORKSPACE} belongs to ${ws_owner}, a user on this VM," >&2
+        echo "         not to ${USER_NAME}. It is left as it is. If it holds the files" >&2
+        if (( PURGE )); then
+            echo "         of ${USER_NAME}, delete it:" >&2
+            echo "           rm -rf ${USER_WORKSPACE}" >&2
+        else
+            echo "         of ${USER_NAME}, lock it:" >&2
+            echo "           chown -R root:root ${USER_WORKSPACE} && chmod 700 ${USER_WORKSPACE}" >&2
+        fi
+        return 0
+    fi
     if (( PURGE )); then
         echo "==> Deleting the workspace ${USER_WORKSPACE}"
         rm -rf "$USER_WORKSPACE"
@@ -218,6 +238,9 @@ systemctl disable --now "agent-netns@${USER_NAME}" 2>/dev/null || true
 if [[ -e "/run/netns/agent-${USER_NAME}" && -x /usr/local/sbin/agent-netns ]]; then
     /usr/local/sbin/agent-netns down "$USER_NAME" || true
 fi
+# The down step removes the resolv.conf of the namespace, but only when the
+# namespace exists. A namespace that did not start can leave it.
+rm -rf "/etc/netns/agent-${USER_NAME}"
 rm -f "$NETNS_CONF"
 
 # ---------------------------------------------------------------------------

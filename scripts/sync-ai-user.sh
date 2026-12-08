@@ -209,12 +209,13 @@ install_dotfile() {
 #   install/<rel>        A file made from an .example template, such as
 #                        .bash_secrets, that differs from the template.
 #
-# The reads run as the agent, as everywhere here. The writes are root's, so
-# the directory must be out of the agent's reach: a symlink that the agent
-# put on the path would send the files elsewhere. Every directory on the
-# path that exists must be owned by root, with no write bit for group or
-# others. That rules out the home, the workspace and /tmp by what they are,
-# not by their names. ACLs are not examined.
+# The reads in the home run as the agent, as everywhere here. Root writes
+# the export, and --import reads it as root, so the directory must be out of
+# the agent's reach: a symlink that the agent put on the path would send the
+# files elsewhere, or bring in a file that the agent chose. Every directory
+# on the path that exists must be owned by root, with no write bit for group
+# or others. That rules out the home, the workspace and /tmp by what they
+# are, not by their names. ACLs are not examined.
 # ---------------------------------------------------------------------------
 check_root_only_path() {
     local canon prefix="" comp owner mode
@@ -229,8 +230,8 @@ check_root_only_path() {
         # the write bit.
         if [[ "$owner" != 0 || "$mode" =~ [2367][0-7]$ || "$mode" =~ [2367]$ ]]; then
             echo "ERROR: ${prefix} is open to others than root (owner ${owner}, mode ${mode})." >&2
-            echo "       Root writes the export, so every directory on the way to it" >&2
-            echo "       must be root's and not writable by group or others." >&2
+            echo "       Root reads and writes the export, so every directory on the" >&2
+            echo "       way to it must be root's and not writable by group or others." >&2
             exit 2
         fi
     done
@@ -311,11 +312,28 @@ export_dotfiles() {
 # so run this after a sync. The export is left where it is.
 # ---------------------------------------------------------------------------
 import_dotfiles() {
-    local dir="$1" f rel dest tmpl bdir="${BACKUP_DIR}-imported" count=0
+    local dir="$1" f rel dest tmpl bdir="${BACKUP_DIR}-imported" count=0 open
 
+    # Read from the path that the checks examine, as the export does.
+    dir="$(realpath -m -- "$dir")"
     if [[ ! -d "$dir" ]]; then
         echo "ERROR: no export at ${dir}" >&2
         exit 1
+    fi
+    # Root reads the files of the export. If the agent can change an entry in
+    # it, the agent can put a symlink in the place of a file or a directory
+    # after find lists it, and root then reads a file that the agent chose.
+    # So the path gets the check of --export, and each entry in the export
+    # must be root's and not writable by group or others. A symlink is not
+    # read, so its mode does not count.
+    check_root_only_path "$dir"
+    open="$(find "$dir" -mindepth 1 \( ! -uid 0 -o \( ! -type l -perm /022 \) \) \
+                -print -quit)"
+    if [[ -n "$open" ]]; then
+        echo "ERROR: ${open} is open to others than root." >&2
+        echo "       Root reads the export, so each file and directory in it must" >&2
+        echo "       be root's and not writable by group or others." >&2
+        exit 2
     fi
 
     if [[ -d "${dir}/install" ]]; then
