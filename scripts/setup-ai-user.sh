@@ -86,12 +86,12 @@ if [[ -L "$AGENTS_ROOT" ]]; then
     exit 2
 fi
 if [[ -e "$AGENTS_ROOT" ]]; then
+    ROOT_IS_NEW=0
     read -r ROOT_OWNER ROOT_PERMS < <(stat -c '%u %A' "$AGENTS_ROOT")
     if [[ "$ROOT_OWNER" != 0 || "$ROOT_PERMS" != d????-??-? ]]; then
         echo "ERROR: ${AGENTS_ROOT} is not a directory of root alone" \
              "(owner ${ROOT_OWNER}, ${ROOT_PERMS})." >&2
         echo "       The agents root must be a new path, or a directory that is" >&2
-    ROOT_IS_NEW=0
         echo "       root's and not writable by group or others." >&2
         exit 2
     fi

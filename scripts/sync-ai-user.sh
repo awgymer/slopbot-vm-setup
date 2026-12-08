@@ -18,7 +18,8 @@
 #   No copy kept yet     As for a local change, since the two cannot be told
 #                        apart. This happens once per file.
 #
-# Only the newest BACKUP_KEEP backup folders are kept.
+# Only the newest BACKUP_KEEP backup folders are kept. A folder that --import
+# made, <date>-imported, is always kept.
 #
 # Every read and write inside the home runs as the agent user, not as root.
 # The agent owns the home, and can put a symlink there that points outside
@@ -427,12 +428,14 @@ if (( ! DRY_RUN )); then
         as_user sh -c 'echo "source ~/.bashrc.local" >> "$1"' _ "${USER_HOME}/.bashrc"
     fi
 
-    # Keep only the newest backup folders. Their names sort by date.
+    # Keep only the newest backup folders. Their names sort by date. A
+    # folder that --import made is not counted and not removed: it can hold
+    # the only copy of an imported credentials file.
     if as_user test -d "$BACKUP_ROOT"; then
         while IFS= read -r old; do
             as_user rm -rf -- "$old"
             echo "    ${old} (old backup removed)"
-        done < <(as_user find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$BACKUP_KEEP")
+        done < <(as_user find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name '*-imported' | sort | head -n -"$BACKUP_KEEP")
     fi
 fi
 

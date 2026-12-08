@@ -48,11 +48,16 @@ resolve_agents_root() {
         fi
     fi
     AGENTS_ROOT="${AGENTS_ROOT:-/agents}"
+    # Make the path canonical before the check, so that // or /data/.. is
+    # seen as /. The -s option keeps a symbolic link as it is:
+    # setup-ai-user.sh refuses a root that is one.
+    if [[ "$AGENTS_ROOT" == /* ]]; then
+        AGENTS_ROOT="$(realpath -ms -- "$AGENTS_ROOT")"
+    fi
     if [[ "$AGENTS_ROOT" != /?* ]]; then
         echo "ERROR: AGENTS_ROOT must be an absolute path below /" >&2
         exit 2
     fi
-    AGENTS_ROOT="${AGENTS_ROOT%/}"
     WORKSPACE_ROOT="${AGENTS_ROOT}/workspace"
     HOME_ROOT="${AGENTS_ROOT}/home"
     STATE_ROOT="${AGENTS_ROOT}/state"
@@ -103,9 +108,11 @@ lock_dir() {
     # The top directory first, so that the directory is closed while the
     # pass over its files runs, and stays closed if the pass is interrupted.
     # g-s is explicit: chmod keeps the setgid bit of a directory otherwise.
+    # -h changes a link itself, not what it points to, as in the adoption
+    # pass of setup-ai-user.sh.
     chown root:root "$1"
     chmod u=rwx,go=,g-s "$1"
-    chown -R root:root "$1"
+    chown -R -h root:root "$1"
 }
 
 # ---------------------------------------------------------------------------

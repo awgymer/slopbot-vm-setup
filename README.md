@@ -175,7 +175,7 @@ To tell a local change from a file that is only out of date, the script keeps a 
 | No copy kept yet — the first run on a VM set up before this script | As for local changes, since the two cannot be told apart. This happens once per file |
 | File deleted on the VM | The repo version is installed again |
 
-Each run lists what it backed up, with a `diff` command for each file. Only the 2 newest backup folders are kept (`BACKUP_KEEP` in the script).
+Each run lists what it backed up, with a `diff` command for each file. Only the 2 newest backup folders are kept (`BACKUP_KEEP` in the script). A folder that an import made, `<date>-imported`, is not counted and is not removed: delete it when you have what you need from it.
 
 To take your changes into the new version:
 
