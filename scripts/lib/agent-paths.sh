@@ -100,8 +100,14 @@ lock_dir() {
 # Lock each directory in a root of workspaces or homes that a new account
 # could get by its numeric IDs. A directory is left alone when root owns it,
 # or when the account of its name owns it. Of the others, one is locked when
-# its owner or its group is no one on this VM, or when its owner is an agent
-# of another name. A directory of the admin user is not a risk and is left.
+# its owner or its group is no one on this VM. A directory of the admin user
+# is not a risk and is left.
+#
+# A directory that an agent of another name owns gets a warning and no lock.
+# No new account can get it, since its IDs are in use. The lock would also
+# take the owners of all its files, which cannot be put back, and the
+# directory can be one that a person made for that agent. The agent can
+# read it, so the warning shows how to lock it by hand.
 #   lock_orphans <root> [<name to skip>]
 # ---------------------------------------------------------------------------
 lock_orphans() {
@@ -118,11 +124,15 @@ lock_orphans() {
             continue
         fi
         owner="$(getent passwd "$uid" | cut -d: -f1 || true)"
-        if [[ -z "$owner" ]] || ! getent group "$gid" >/dev/null \
-              || [[ -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
+        if [[ -z "$owner" ]] || ! getent group "$gid" >/dev/null; then
             echo "    Locking ${entry}: its owner ${uid}:${gid}" \
                  "(${owner:-no user} on this VM) is not a user ${name}"
             lock_dir "$entry"
+        elif [[ -e "${NFT_USER_PREFIX}${owner}.nft" ]]; then
+            echo "WARNING: ${entry} belongs to the agent ${owner}, not to a user ${name}." >&2
+            echo "         ${owner} can read it. It is left as it is. If it holds the" >&2
+            echo "         files of another agent, lock it:" >&2
+            echo "           chown -R root:root ${entry} && chmod 700 ${entry}" >&2
         fi
     done < <(find "$1" -mindepth 1 -maxdepth 1 -type d)
 }

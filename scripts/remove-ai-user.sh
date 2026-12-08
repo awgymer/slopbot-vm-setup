@@ -82,11 +82,14 @@ set_agent_paths "$USER_NAME"
 # and before it locked the workspace.
 # ---------------------------------------------------------------------------
 finish_state_and_workspace() {
+    # A new export that a run left unfinished holds nothing to keep.
+    rm -rf "${DOTFILES_EXPORT}.new"
     if (( PURGE )); then
         rm -rf "$USER_STATE"
     elif [[ -d "$DOTFILES_EXPORT" ]]; then
         echo "==> Keeping the dotfile changes in ${DOTFILES_EXPORT}"
         echo "    setup-ai-user.sh imports them when it makes ${USER_NAME} again."
+        echo "    To drop them:  rm -rf ${DOTFILES_EXPORT}"
     fi
     rmdir --ignore-fail-on-non-empty "$USER_STATE" "$STATE_ROOT" 2>/dev/null || true
 
@@ -145,25 +148,62 @@ if (( USER_EXISTS )); then
             sleep 1
         done
         pkill -KILL -u "$USER_NAME" 2>/dev/null || true
+        # deluser refuses an account that still has a process.
+        for _ in 1 2 3 4 5; do
+            pgrep -u "$USER_NAME" >/dev/null || break
+            sleep 1
+        done
     fi
 fi
 
 # ---------------------------------------------------------------------------
 # Dotfiles
 #
-# An export from an earlier removal goes, whether or not a new one is made,
-# so that what setup-ai-user.sh imports is from this account and no other.
-# With no account, an export that is there is from the last one, and stays.
+# setup-ai-user.sh deletes an export once it is imported. An export that is
+# still there was not imported, for example because a setup stopped on an
+# error before the import. It can hold the only copy of the credentials of
+# an earlier account, so it goes only when a new export takes its place. The
+# new export is written next to it, and replaces it when it holds something.
 # ---------------------------------------------------------------------------
-if (( USER_EXISTS )); then
-    rm -rf "$DOTFILES_EXPORT"
-fi
 if (( KEEP_DOTFILES )); then
     if (( USER_EXISTS )); then
+        NEW_EXPORT="${DOTFILES_EXPORT}.new"
         install -d -m 700 -o root -g root "$STATE_ROOT" "$USER_STATE"
-        bash "${SCRIPT_DIR}/sync-ai-user.sh" --export "$DOTFILES_EXPORT" "$USER_NAME"
+        rm -rf "$NEW_EXPORT"
+        bash "${SCRIPT_DIR}/sync-ai-user.sh" --export "$NEW_EXPORT" "$USER_NAME"
+        # The export leaves no directory when there is nothing to carry.
+        if [[ -d "$NEW_EXPORT" ]]; then
+            rm -rf "$DOTFILES_EXPORT"
+            mv "$NEW_EXPORT" "$DOTFILES_EXPORT"
+        elif [[ -d "$DOTFILES_EXPORT" ]]; then
+            echo "    The earlier export in ${DOTFILES_EXPORT} was not imported. It stays."
+        fi
     else
         echo "WARNING: --keep-dotfiles: there is no home to export from" >&2
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# The account, its home and its group
+#
+# The account goes before its entries in nftables and sudoers. Those files
+# are the marks of an agent that setup-ai-user.sh made. If deluser fails,
+# the marks and the hardening are still there, and the next run starts
+# again. If a later step fails, the next run finds no account and removes
+# what is left.
+# ---------------------------------------------------------------------------
+if (( USER_EXISTS )); then
+    echo "==> Removing the user ${USER_NAME} and the home ${USER_HOME}"
+    # deluser removes the private group with the user only when the group is
+    # empty, so ubuntu and anyone else leave it first.
+    if [[ "$USER_GROUP" == "$USER_NAME" ]]; then
+        for member in $(getent group "$USER_GROUP" | cut -d: -f4 | tr ',' ' '); do
+            gpasswd -d "$member" "$USER_GROUP" >/dev/null || true
+        done
+    fi
+    deluser --remove-home "$USER_NAME"
+    if getent group "$USER_NAME" >/dev/null; then
+        delgroup "$USER_NAME" 2>/dev/null || true
     fi
 fi
 
@@ -210,24 +250,6 @@ write_namespace_conf
 # Dotfile sync state
 # ---------------------------------------------------------------------------
 rm -rf "$STATE_DIR"
-
-# ---------------------------------------------------------------------------
-# The account, its home and its group
-# ---------------------------------------------------------------------------
-if (( USER_EXISTS )); then
-    echo "==> Removing the user ${USER_NAME} and the home ${USER_HOME}"
-    # deluser removes the private group with the user only when the group is
-    # empty, so ubuntu and anyone else leave it first.
-    if [[ "$USER_GROUP" == "$USER_NAME" ]]; then
-        for member in $(getent group "$USER_GROUP" | cut -d: -f4 | tr ',' ' '); do
-            gpasswd -d "$member" "$USER_GROUP" >/dev/null || true
-        done
-    fi
-    deluser --remove-home "$USER_NAME"
-    if getent group "$USER_NAME" >/dev/null; then
-        delgroup "$USER_NAME" 2>/dev/null || true
-    fi
-fi
 
 finish_state_and_workspace
 

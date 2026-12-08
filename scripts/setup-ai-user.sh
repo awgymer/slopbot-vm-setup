@@ -57,6 +57,23 @@ resolve_agents_root
 check_recorded_root
 set_agent_paths "$USER_NAME"
 
+# An export of remove-ai-user.sh --keep-dotfiles is imported near the end of
+# this script, and deleted then. When the script stops on an error before
+# that, say that the export is still there, so that nobody deletes it or
+# thinks that it is in the home.
+warn_export_not_imported() {
+    local status=$?
+    if (( status != 0 )) && [[ -d "$DOTFILES_EXPORT" ]]; then
+        echo >&2
+        echo "WARNING: this script stopped before it imported the dotfile changes in" >&2
+        echo "         ${DOTFILES_EXPORT}." >&2
+        echo "         They can hold the only copy of ~/.bash_secrets. Do not delete" >&2
+        echo "         them. Correct the error, then run this script again: the" >&2
+        echo "         next run imports them. remove-ai-user.sh keeps them too." >&2
+    fi
+}
+trap warn_export_not_imported EXIT
+
 # The script gives the root to root:root, mode 755. A directory that exists
 # and is somebody else's, or is open to group or others, such as /tmp or a
 # home, is a wrong value and not one to change.
@@ -129,8 +146,8 @@ if ! id "$USER_NAME" &>/dev/null; then
     if [[ -e "${HOME_ROOT}/${USER_NAME}" ]]; then
         echo "ERROR: ${HOME_ROOT}/${USER_NAME} exists, but there is no user ${USER_NAME}." >&2
         echo "       A home from another VM, or from a removed account, is not reused." >&2
-        echo "       It is locked, so only root can read it. Copy what you need out" >&2
-        echo "       of it, remove it, then run this script again:" >&2
+        echo "       As root, copy what you need out of it. Then remove it, and run" >&2
+        echo "       this script again:" >&2
         echo "         rm -rf ${HOME_ROOT}/${USER_NAME}" >&2
         exit 1
     fi
@@ -277,15 +294,26 @@ if [[ -d "$USER_WORKSPACE" ]]; then
             exit 1
         fi
         echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"
+        # Close the top directory first. The old IDs can belong to an agent
+        # that runs on this VM. With the directory open, that agent could
+        # put a symlink in place of a directory during the pass, and send
+        # the change of owner to a file outside the workspace. Root now
+        # owns the top directory, so nobody else can enter it or change
+        # its entries.
+        chown root:root "$USER_WORKSPACE"
+        chmod u=rwx,go=,g-s "$USER_WORKSPACE"
         # Every file goes to the new account, whoever had it before. find
-        # does not follow symlinks, and chown -h changes a link itself, not
-        # what it points to. The pass is over metadata only, so the time it
-        # takes depends on the number of files, not their size.
+        # lists only the entries of the top directory, which is closed.
+        # chown -R goes down from each of them. It does not follow
+        # symlinks, and -h changes a link itself, not what it points to.
+        # The pass is over metadata only, so the time it takes depends on
+        # the number of files, not their size.
         #
         # The top directory is not part of the pass. It gets its owner
         # below, after the pass. A pass that is interrupted leaves the top
-        # directory as it was, so the next run adopts again.
-        find "$USER_WORKSPACE" -mindepth 1 -exec chown -h "${USER_UID}:${USER_GID}" {} +
+        # directory with root, so the next run adopts again.
+        find "$USER_WORKSPACE" -mindepth 1 -maxdepth 1 \
+            -exec chown -R -h "${USER_UID}:${USER_GID}" {} +
     fi
 fi
 

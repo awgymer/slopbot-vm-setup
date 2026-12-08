@@ -242,6 +242,10 @@ export_dotfiles() {
         echo "ERROR: --export needs an absolute path" >&2
         exit 2
     fi
+    # Write to the path that the check examines. The path as given can go
+    # through a symlink, which the check would resolve and the writes would
+    # follow again later.
+    dir="$(realpath -m -- "$dir")"
     check_root_only_path "$dir"
     if [[ -e "$dir" && -n "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
         echo "ERROR: ${dir} exists and is not empty" >&2

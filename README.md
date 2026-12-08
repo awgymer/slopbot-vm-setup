@@ -91,6 +91,8 @@ The workspace is kept unless `--purge-workspace` is given. Its content is not ch
 
 The home always goes. `--keep-dotfiles` saves two things from it first: the local changes to the dotfiles that this repo distributes, and the files filled in from templates, such as `~/.bash_secrets`. Nothing else in the home is read. The export is kept in `/agents/state/<username>/dotfiles`, which is root's, and `setup-ai-user.sh` imports it when it makes the account again — see [Carrying dotfile changes to a new account](#carrying-dotfile-changes-to-a-new-account).
 
+An export stays until `setup-ai-user.sh` imports it. If a setup stops on an error before the import, the script says that the export is still there, and the next run imports it. A removal does not delete such an export. `--keep-dotfiles` replaces it only when the home has changes to export. To drop an export, delete the directory.
+
 ## Shared tools (`install-user-tools.sh`)
 
 Run automatically for both the `ubuntu` user and the agent user. Installs:
@@ -260,7 +262,7 @@ sudo ./scripts/setup-ai-user.sh --adopt-workspace claude
 
 Every file changes owner, also the files that `ubuntu` made in the workspace. `ubuntu` keeps its access through the group of the agent. The pass is over metadata, so it takes time in proportion to the number of files, not their size. The same flag brings back the workspace of an agent that `remove-ai-user.sh` removed, which belongs to root.
 
-A workspace or a home on the volume whose agent has no account is a risk: the next account made could get the numeric IDs of its files, and a home holds credentials. Each run of `setup-ai-user.sh` locks such a directory before it makes an account. It gives the files to root and sets the top directory to mode 700, as `remove-ai-user.sh` does. The lock applies when the owner or the group of the directory is no one on the VM, or when the owner is an agent of another name. A locked workspace waits for `--adopt-workspace`. A locked home is not adopted: delete it when you have what you need from it.
+A workspace or a home on the volume whose agent has no account is a risk: the next account made could get the numeric IDs of its files, and a home holds credentials. Each run of `setup-ai-user.sh` locks such a directory before it makes an account. It gives the files to root and sets the top directory to mode 700, as `remove-ai-user.sh` does. The lock applies when the owner or the group of the directory is no one on the VM. A directory that an agent of another name owns is not locked, since no new account can get its IDs and the directory can be one that you made for that agent. The script prints a warning with the commands that lock it by hand, because that agent can read it. A locked workspace waits for `--adopt-workspace`. A locked home is not adopted: delete it when you have what you need from it.
 
 The steps, with one agent `claude`:
 
