@@ -233,7 +233,7 @@ The script does not take the workspace root over while anything other than agent
 
 To use a different root, give `AGENTS_ROOT` to the script: `sudo AGENTS_ROOT=/data ./scripts/setup-ai-user.sh claude`. The homes go in `<root>/home` and the workspaces in `<root>/workspace`. The first run writes `WORKSPACE_ROOT` to `/etc/environment`, and later runs of every agent script read the root back from it, so the override is needed once. An agent that exists keeps the home it has. The script warns when that home is not under `<root>/home`, and shows the `usermod` command that moves it.
 
-The root must be a new path, or a directory that is root's and not writable by group or others. The script stops for any other directory, such as `/tmp` or a home, and changes nothing.
+The root must be a new path, or a directory that is root's, not writable by group or others, and open for others to enter, such as mode 755. The script stops for any other directory, such as `/tmp`, a home or `/root`, and changes nothing. It does not change the owner or the mode of a root that exists.
 
 #### A VM set up by an earlier version
 

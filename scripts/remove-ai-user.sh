@@ -127,6 +127,9 @@ if id "$USER_NAME" &>/dev/null; then
     USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 elif [[ ! -e "$NFT_FILE" && ! -e "$SUDOERS_FILE" && ! -e "$NETNS_CONF" && ! -d "$STATE_DIR" ]]; then
     echo "There is no user ${USER_NAME}, and nothing of one is left."
+    if (( KEEP_DOTFILES )); then
+        echo "WARNING: --keep-dotfiles: there is no home to export from" >&2
+    fi
     finish_state_and_workspace
     exit 0
 else

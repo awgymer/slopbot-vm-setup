@@ -74,9 +74,12 @@ warn_export_not_imported() {
 }
 trap warn_export_not_imported EXIT
 
-# The script gives the root to root:root, mode 755. A directory that exists
-# and is somebody else's, or is open to group or others, such as /tmp or a
-# home, is a wrong value and not one to change.
+# The script makes a new root with root:root, mode 755. It does not change a
+# directory that exists. One that is somebody else's, or is open to group or
+# others, such as /tmp or a home, is a wrong value. So is one that others
+# cannot enter, such as /root: the agents must pass through the root, and a
+# change of its mode would open a directory that was closed for a reason.
+ROOT_IS_NEW=1
 if [[ -L "$AGENTS_ROOT" ]]; then
     echo "ERROR: ${AGENTS_ROOT} is a symbolic link. Give the directory that it" >&2
     echo "       points to: AGENTS_ROOT=$(realpath -m -- "$AGENTS_ROOT")" >&2
@@ -88,7 +91,16 @@ if [[ -e "$AGENTS_ROOT" ]]; then
         echo "ERROR: ${AGENTS_ROOT} is not a directory of root alone" \
              "(owner ${ROOT_OWNER}, ${ROOT_PERMS})." >&2
         echo "       The agents root must be a new path, or a directory that is" >&2
+    ROOT_IS_NEW=0
         echo "       root's and not writable by group or others." >&2
+        exit 2
+    fi
+    if [[ "$ROOT_PERMS" != d????-??-[xt] ]]; then
+        echo "ERROR: others cannot enter ${AGENTS_ROOT} (${ROOT_PERMS}). The agents must" >&2
+        echo "       pass through the agents root, and this script does not change" >&2
+        echo "       the mode of a directory that exists. If it is the correct" >&2
+        echo "       directory, open it, then run this script again:" >&2
+        echo "         chmod 755 ${AGENTS_ROOT}" >&2
         exit 2
     fi
 fi
@@ -124,8 +136,11 @@ echo "==> Creating user"
 # the credentials and the tools of that account, so it is not reused, and
 # it is not deleted here either: that is a decision for a person.
 mkdir -p "$HOME_ROOT"
-chown root:root "$AGENTS_ROOT" "$HOME_ROOT"
-chmod 755 "$AGENTS_ROOT"
+if (( ROOT_IS_NEW )); then
+    chown root:root "$AGENTS_ROOT"
+    chmod 755 "$AGENTS_ROOT"
+fi
+chown root:root "$HOME_ROOT"
 chmod 751 "$HOME_ROOT"
 
 # A workspace or a home from another VM belongs to the numeric IDs that its
@@ -205,128 +220,6 @@ SUDOERS_HITS="$(grep -rE "^\s*${USER_NAME}\s" /etc/sudoers /etc/sudoers.d/ 2>/de
 if [ -n "$SUDOERS_HITS" ]; then
     echo "WARNING: sudoers entries found for ${USER_NAME} — review and remove manually:" >&2
     echo "$SUDOERS_HITS" >&2
-fi
-
-# ---------------------------------------------------------------------------
-# Workspace
-#
-# WORKSPACE_ROOT belongs to ubuntu and holds one directory per agent user.
-# Each agent owns its own directory, with its own group. ubuntu joins that
-# group, so ubuntu has full access to every workspace, and no agent can
-# reach the workspace of another.
-# ---------------------------------------------------------------------------
-echo "==> Creating ${USER_WORKSPACE}"
-mkdir -p "$WORKSPACE_ROOT"
-
-# An earlier version of this script gave the root itself to one agent. Take
-# it over only when it holds nothing but agent directories, so that files
-# from such a VM are left for a person to move.
-STRAY=""
-while IFS= read -r entry; do
-    [[ -n "$entry" ]] || continue
-    name="$(basename "$entry")"
-    # An ext4 volume mounted at the root has a lost+found of its own.
-    [[ "$name" == "lost+found" ]] && continue
-    # A locked workspace, kept for an agent that has no account now.
-    [[ -d "$entry" && ! -L "$entry" && "$(stat -c '%u %a' "$entry")" == "0 700" ]] && continue
-    if [[ ! -d "$entry" ]] || ! id "$name" &>/dev/null; then
-        STRAY="${STRAY}    ${entry}"$'\n'
-    fi
-done < <(find "$WORKSPACE_ROOT" -mindepth 1 -maxdepth 1 2>/dev/null)
-
-if [[ -n "$STRAY" ]]; then
-    echo "WARNING: ${WORKSPACE_ROOT} holds things that are not agent directories:" >&2
-    printf '%s' "$STRAY" >&2
-    echo "         Leaving ${WORKSPACE_ROOT} as it is. If these are the workspaces" >&2
-    echo "         of agents that do not exist on this VM yet, run this script for" >&2
-    echo "         each of them. Move anything else into ${USER_WORKSPACE}/." >&2
-else
-    if id ubuntu &>/dev/null; then
-        chown ubuntu:ubuntu "$WORKSPACE_ROOT"
-    fi
-    # 751: an agent can enter its own directory, but cannot list the root
-    #      to see which other agents exist.
-    chmod 751 "$WORKSPACE_ROOT"
-fi
-
-# adduser makes a private group for each user, with the name of the user.
-# The workspace goes to that group, and ubuntu joins it, so the group must
-# belong to this agent alone. Stop if the account was made some other way
-# and shares its primary group, since every user of that group would reach
-# the workspace.
-USER_GROUP="$(id -gn "$USER_NAME")"
-if [[ "$USER_GROUP" != "$USER_NAME" ]]; then
-    echo "ERROR: the primary group of ${USER_NAME} is '${USER_GROUP}', not a private group." >&2
-    echo "       Give ${USER_NAME} its own group, then run this script again:" >&2
-    echo "         groupadd ${USER_NAME} && usermod -g ${USER_NAME} ${USER_NAME}" >&2
-    exit 1
-fi
-# getent group lists only the supplementary members. A user whose primary
-# group this is appears in the passwd database instead, so look in both.
-USER_GID="$(id -g "$USER_NAME")"
-OTHERS="$( {
-    getent group "$USER_GROUP" | cut -d: -f4 | tr ',' '\n'
-    getent passwd | awk -F: -v g="$USER_GID" '$4 == g { print $1 }'
-} | awk -v u="$USER_NAME" '$0 != "" && $0 != "ubuntu" && $0 != u' | sort -u | paste -sd,)"
-if [[ -n "$OTHERS" ]]; then
-    echo "WARNING: group '${USER_GROUP}' has other members (${OTHERS})." >&2
-    echo "         They will reach ${USER_WORKSPACE} as well." >&2
-fi
-
-# Files are owned by numbers, not names. A workspace from another VM belongs
-# to the numbers that the account had there, and one that remove-ai-user.sh
-# kept belongs to root. The agent cannot read either. Giving every file to
-# the new account is a conscious step: --adopt-workspace.
-USER_UID="$(id -u "$USER_NAME")"
-if [[ -d "$USER_WORKSPACE" ]]; then
-    read -r OLD_UID OLD_GID < <(stat -c '%u %g' "$USER_WORKSPACE")
-    if [[ "$OLD_UID" != "$USER_UID" || "$OLD_GID" != "$USER_GID" ]]; then
-        OLD_OWNER="$(getent passwd "$OLD_UID" | cut -d: -f1 || true)"
-        OLD_GROUP="$(getent group "$OLD_GID" | cut -d: -f1 || true)"
-        echo "    ${USER_WORKSPACE} belongs to ${OLD_UID}:${OLD_GID}" \
-             "(${OLD_OWNER:-no user}:${OLD_GROUP:-no group} on this VM)." \
-             "${USER_NAME} is ${USER_UID}:${USER_GID}."
-        if (( ! ADOPT_WORKSPACE )); then
-            echo "ERROR: ${USER_NAME} does not own its workspace." >&2
-            echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
-            echo "       another, give them to this account:" >&2
-            echo "         $(basename "$0") --adopt-workspace ${USER_NAME}" >&2
-            exit 1
-        fi
-        echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"
-        # Close the top directory first. The old IDs can belong to an agent
-        # that runs on this VM. With the directory open, that agent could
-        # put a symlink in place of a directory during the pass, and send
-        # the change of owner to a file outside the workspace. Root now
-        # owns the top directory, so nobody else can enter it or change
-        # its entries.
-        chown root:root "$USER_WORKSPACE"
-        chmod u=rwx,go=,g-s "$USER_WORKSPACE"
-        # Every file goes to the new account, whoever had it before. find
-        # lists only the entries of the top directory, which is closed.
-        # chown -R goes down from each of them. It does not follow
-        # symlinks, and -h changes a link itself, not what it points to.
-        # The pass is over metadata only, so the time it takes depends on
-        # the number of files, not their size.
-        #
-        # The top directory is not part of the pass. It gets its owner
-        # below, after the pass. A pass that is interrupted leaves the top
-        # directory with root, so the next run adopts again.
-        find "$USER_WORKSPACE" -mindepth 1 -maxdepth 1 \
-            -exec chown -R -h "${USER_UID}:${USER_GID}" {} +
-    fi
-fi
-
-mkdir -p "$USER_WORKSPACE"
-chown "${USER_NAME}:${USER_GROUP}" "$USER_WORKSPACE"
-# 2770: setgid so new files take the agent's group, which ubuntu is in;
-#       owner rwx, group rwx, other none.
-chmod 2770 "$USER_WORKSPACE"
-
-# ubuntu joins the agent's group, for full access to that workspace.
-# A login that is already open picks the group up at the next login.
-if id ubuntu &>/dev/null; then
-    usermod -aG "$USER_GROUP" ubuntu
 fi
 
 # ---------------------------------------------------------------------------
@@ -659,6 +552,133 @@ if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q '^Status: acti
     echo "WARNING: ufw is active. Its default forward policy is DROP, which" >&2
     echo "         stops the agent namespaces. Set DEFAULT_FORWARD_POLICY=\"ACCEPT\"" >&2
     echo "         in /etc/default/ufw, or add route rules for ${AGENT_NET_PREFIX}.0.0/16." >&2
+fi
+
+# ---------------------------------------------------------------------------
+# Workspace
+#
+# WORKSPACE_ROOT belongs to ubuntu and holds one directory per agent user.
+# Each agent owns its own directory, with its own group. ubuntu joins that
+# group, so ubuntu has full access to every workspace, and no agent can
+# reach the workspace of another.
+#
+# This comes after the hardening. The adoption is a pass over every file of
+# the workspace, which can take long and can stop. A run that stops here
+# leaves an account that has the hardening, and that remove-ai-user.sh
+# accepts.
+# ---------------------------------------------------------------------------
+echo "==> Creating ${USER_WORKSPACE}"
+mkdir -p "$WORKSPACE_ROOT"
+
+# An earlier version of this script gave the root itself to one agent. Take
+# it over only when it holds nothing but agent directories, so that files
+# from such a VM are left for a person to move.
+STRAY=""
+while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    name="$(basename "$entry")"
+    # An ext4 volume mounted at the root has a lost+found of its own.
+    [[ "$name" == "lost+found" ]] && continue
+    # A locked workspace, kept for an agent that has no account now.
+    [[ -d "$entry" && ! -L "$entry" && "$(stat -c '%u %a' "$entry")" == "0 700" ]] && continue
+    if [[ ! -d "$entry" ]] || ! id "$name" &>/dev/null; then
+        STRAY="${STRAY}    ${entry}"$'\n'
+    fi
+done < <(find "$WORKSPACE_ROOT" -mindepth 1 -maxdepth 1 2>/dev/null)
+
+if [[ -n "$STRAY" ]]; then
+    echo "WARNING: ${WORKSPACE_ROOT} holds things that are not agent directories:" >&2
+    printf '%s' "$STRAY" >&2
+    echo "         Leaving ${WORKSPACE_ROOT} as it is. If these are the workspaces" >&2
+    echo "         of agents that do not exist on this VM yet, run this script for" >&2
+    echo "         each of them. Move anything else into ${USER_WORKSPACE}/." >&2
+else
+    if id ubuntu &>/dev/null; then
+        chown ubuntu:ubuntu "$WORKSPACE_ROOT"
+    fi
+    # 751: an agent can enter its own directory, but cannot list the root
+    #      to see which other agents exist.
+    chmod 751 "$WORKSPACE_ROOT"
+fi
+
+# adduser makes a private group for each user, with the name of the user.
+# The workspace goes to that group, and ubuntu joins it, so the group must
+# belong to this agent alone. Stop if the account was made some other way
+# and shares its primary group, since every user of that group would reach
+# the workspace.
+USER_GROUP="$(id -gn "$USER_NAME")"
+if [[ "$USER_GROUP" != "$USER_NAME" ]]; then
+    echo "ERROR: the primary group of ${USER_NAME} is '${USER_GROUP}', not a private group." >&2
+    echo "       Give ${USER_NAME} its own group, then run this script again:" >&2
+    echo "         groupadd ${USER_NAME} && usermod -g ${USER_NAME} ${USER_NAME}" >&2
+    exit 1
+fi
+# getent group lists only the supplementary members. A user whose primary
+# group this is appears in the passwd database instead, so look in both.
+USER_GID="$(id -g "$USER_NAME")"
+OTHERS="$( {
+    getent group "$USER_GROUP" | cut -d: -f4 | tr ',' '\n'
+    getent passwd | awk -F: -v g="$USER_GID" '$4 == g { print $1 }'
+} | awk -v u="$USER_NAME" '$0 != "" && $0 != "ubuntu" && $0 != u' | sort -u | paste -sd,)"
+if [[ -n "$OTHERS" ]]; then
+    echo "WARNING: group '${USER_GROUP}' has other members (${OTHERS})." >&2
+    echo "         They will reach ${USER_WORKSPACE} as well." >&2
+fi
+
+# Files are owned by numbers, not names. A workspace from another VM belongs
+# to the numbers that the account had there, and one that remove-ai-user.sh
+# kept belongs to root. The agent cannot read either. Giving every file to
+# the new account is a conscious step: --adopt-workspace.
+USER_UID="$(id -u "$USER_NAME")"
+if [[ -d "$USER_WORKSPACE" ]]; then
+    read -r OLD_UID OLD_GID < <(stat -c '%u %g' "$USER_WORKSPACE")
+    if [[ "$OLD_UID" != "$USER_UID" || "$OLD_GID" != "$USER_GID" ]]; then
+        OLD_OWNER="$(getent passwd "$OLD_UID" | cut -d: -f1 || true)"
+        OLD_GROUP="$(getent group "$OLD_GID" | cut -d: -f1 || true)"
+        echo "    ${USER_WORKSPACE} belongs to ${OLD_UID}:${OLD_GID}" \
+             "(${OLD_OWNER:-no user}:${OLD_GROUP:-no group} on this VM)." \
+             "${USER_NAME} is ${USER_UID}:${USER_GID}."
+        if (( ! ADOPT_WORKSPACE )); then
+            echo "ERROR: ${USER_NAME} does not own its workspace." >&2
+            echo "       If the files are from a previous ${USER_NAME}, on this VM or" >&2
+            echo "       another, give them to this account:" >&2
+            echo "         $(basename "$0") --adopt-workspace ${USER_NAME}" >&2
+            exit 1
+        fi
+        echo "==> Adopting ${USER_WORKSPACE}: ${OLD_UID}:${OLD_GID} -> ${USER_UID}:${USER_GID}"
+        # Close the top directory first. The old IDs can belong to an agent
+        # that runs on this VM. With the directory open, that agent could
+        # put a symlink in place of a directory during the pass, and send
+        # the change of owner to a file outside the workspace. Root now
+        # owns the top directory, so nobody else can enter it or change
+        # its entries.
+        chown root:root "$USER_WORKSPACE"
+        chmod u=rwx,go=,g-s "$USER_WORKSPACE"
+        # Every file goes to the new account, whoever had it before. find
+        # lists only the entries of the top directory, which is closed.
+        # chown -R goes down from each of them. It does not follow
+        # symlinks, and -h changes a link itself, not what it points to.
+        # The pass is over metadata only, so the time it takes depends on
+        # the number of files, not their size.
+        #
+        # The top directory is not part of the pass. It gets its owner
+        # below, after the pass. A pass that is interrupted leaves the top
+        # directory with root, so the next run adopts again.
+        find "$USER_WORKSPACE" -mindepth 1 -maxdepth 1 \
+            -exec chown -R -h "${USER_UID}:${USER_GID}" {} +
+    fi
+fi
+
+mkdir -p "$USER_WORKSPACE"
+chown "${USER_NAME}:${USER_GROUP}" "$USER_WORKSPACE"
+# 2770: setgid so new files take the agent's group, which ubuntu is in;
+#       owner rwx, group rwx, other none.
+chmod 2770 "$USER_WORKSPACE"
+
+# ubuntu joins the agent's group, for full access to that workspace.
+# A login that is already open picks the group up at the next login.
+if id ubuntu &>/dev/null; then
+    usermod -aG "$USER_GROUP" ubuntu
 fi
 
 # ===========================================================================

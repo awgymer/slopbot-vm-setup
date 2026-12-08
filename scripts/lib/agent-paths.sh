@@ -38,6 +38,9 @@ NAMESPACE_CONF="/etc/security/namespace.d/agent-users.conf"
 # ---------------------------------------------------------------------------
 resolve_agents_root() {
     local from_env
+    # check_recorded_root gives other advice for a root that was given.
+    AGENTS_ROOT_GIVEN=0
+    [[ -n "${AGENTS_ROOT:-}" ]] && AGENTS_ROOT_GIVEN=1
     if [[ -z "${AGENTS_ROOT:-}" ]]; then
         from_env="$(sed -n 's/^WORKSPACE_ROOT=//p' /etc/environment 2>/dev/null | tail -1)"
         if [[ "$from_env" == /*/workspace ]]; then
@@ -70,7 +73,16 @@ check_recorded_root() {
     fi
     echo "ERROR: /etc/environment has WORKSPACE_ROOT=${recorded}, but the workspaces" >&2
     echo "       go in ${WORKSPACE_ROOT}. The agents of this VM use ${recorded}." >&2
-    echo "       To move them, stop the agents, then for each agent:" >&2
+    # A root that was given, against a record that the scripts can read back:
+    # the usual cause is a wrong value, and the cure is to leave it out.
+    if (( AGENTS_ROOT_GIVEN )) && [[ "${recorded%/}" == /*/workspace ]]; then
+        echo "       AGENTS_ROOT=${AGENTS_ROOT} was given. To use the recorded root, run" >&2
+        echo "       this script again without AGENTS_ROOT." >&2
+        echo "       To move the workspaces to ${WORKSPACE_ROOT} instead, stop the" >&2
+        echo "       agents, then for each agent:" >&2
+    else
+        echo "       To move them, stop the agents, then for each agent:" >&2
+    fi
     echo "         mkdir -p ${WORKSPACE_ROOT}" >&2
     echo "         mv ${recorded%/}/<username> ${WORKSPACE_ROOT}/<username>" >&2
     echo "       Then remove the old record, and run this script again:" >&2
