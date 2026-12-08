@@ -69,6 +69,7 @@ fi
 # shellcheck source=lib/agent-paths.sh
 source "${SCRIPT_DIR}/lib/agent-paths.sh"
 resolve_agents_root
+check_root_mounted
 check_recorded_root
 set_agent_paths "$USER_NAME"
 check_no_links

@@ -9,9 +9,9 @@
 #                                STATE_ROOT
 #   set_agent_paths <username>   sets the paths of one agent
 #
-# setup-ai-user.sh and remove-ai-user.sh also call check_recorded_root,
-# check_no_links and check_not_protected, since they act on the accounts and
-# the workspaces. classify_dir is the one place that reads the state of a
+# setup-ai-user.sh and remove-ai-user.sh also call check_root_mounted,
+# check_recorded_root, check_no_links and check_not_protected, since they
+# act on the accounts and the workspaces. classify_dir is the one place that reads the state of a
 # workspace or a home from its owner, group and mode. lock_orphans, the
 # removal, the scan of the workspace root and the adoption act on its answer.
 #
@@ -64,6 +64,39 @@ resolve_agents_root() {
     WORKSPACE_ROOT="${AGENTS_ROOT}/workspace"
     HOME_ROOT="${AGENTS_ROOT}/home"
     STATE_ROOT="${AGENTS_ROOT}/state"
+}
+
+# ---------------------------------------------------------------------------
+# Stop when /etc/fstab has a mount point at the agents root, at a directory
+# above it, or at a directory below it, such as <root>/workspace, and
+# nothing is mounted there. A volume that did not attach at boot, with the
+# nofail option, leaves an empty directory on the boot disk.
+# setup-ai-user.sh would make the homes and the workspaces there, and the
+# volume would hide them when it is mounted. remove-ai-user.sh would not
+# find the workspace, and would not lock it. A mount that a systemd unit
+# makes, with no line in /etc/fstab, is not examined. findmnt shows a space
+# in a path as \x20, and printf %b turns it back. findmnt shows the path as
+# fstab has it, so realpath removes a slash at the end. Lines such as swap
+# have no absolute path, and do not count. resolve_agents_root must have
+# run.
+# ---------------------------------------------------------------------------
+check_root_mounted() {
+    local target
+    while IFS= read -r target; do
+        target="$(printf '%b' "$target")"
+        [[ "$target" == /* ]] || continue
+        target="$(realpath -ms -- "$target")"
+        [[ "$target" == / ]] && continue
+        [[ "$AGENTS_ROOT" == "$target" || "$AGENTS_ROOT" == "$target"/* \
+              || "$target" == "$AGENTS_ROOT"/* ]] || continue
+        mountpoint -q -- "$target" && continue
+        echo "ERROR: /etc/fstab mounts a filesystem at ${target}, but nothing is mounted" >&2
+        echo "       there. That filesystem holds the agents root ${AGENTS_ROOT}," >&2
+        echo "       or a part of it. Mount it, then run this script again:" >&2
+        echo "         mount ${target}" >&2
+        echo "       If the volume is gone for good, remove its line from /etc/fstab." >&2
+        exit 1
+    done < <(findmnt --fstab -rn -o TARGET 2>/dev/null || true)
 }
 
 # ---------------------------------------------------------------------------
